@@ -1,0 +1,310 @@
+
+"""
+train_tfidf.py
+
+Baseline TF-IDF + Logistic Regression.
+Usa gli stessi split di RoBERTa.
+
+Input:
+    train_csv
+    val_csv
+
+Output:
+    val_probs.csv
+    tfidf_lr.joblib
+    metrics.json
+
+Non usa GPU e non modifica i modelli RoBERTa.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.pipeline import FeatureUnion
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    balanced_accuracy_score,
+    f1_score,
+    matthews_corrcoef,
+    roc_auc_score,
+)
+
+from chunks import read_split
+
+
+def calculate_metrics(y, prob):
+    """Metriche calcolate a livello autore, con soglia 0.5."""
+
+    y = np.asarray(y, dtype=int)
+    prob = np.asarray(prob, dtype=float)
+    pred = (prob >= 0.5).astype(int)
+
+    result = {
+        "n_authors": int(len(y)),
+        "pos_rate": float(y.mean()),
+        "accuracy": float(accuracy_score(y, pred)),
+        "balanced_accuracy": float(
+            balanced_accuracy_score(y, pred)
+        ),
+        "macro_f1": float(
+            f1_score(y, pred, average="macro", zero_division=0)
+        ),
+        "f1_pos": float(
+            f1_score(y, pred, zero_division=0)
+        ),
+        "mcc": float(matthews_corrcoef(y, pred)),
+    }
+
+    # AUC non è definita se validation contiene una sola classe.
+    if len(np.unique(y)) == 2:
+        result["auc"] = float(roc_auc_score(y, prob))
+    else:
+        result["auc"] = None
+
+    return result
+
+
+def build_vectorizer():
+    """
+    TF-IDF combinato:
+    - word n-grams: parole singole e coppie di parole
+    - char n-grams: sequenze di 3-5 caratteri
+
+    Le due rappresentazioni vengono concatenate.
+    """
+
+    word_tfidf = TfidfVectorizer(
+        analyzer="word",
+        ngram_range=(1, 2),
+        min_df=1,
+        max_features=100_000,
+        sublinear_tf=True,
+        strip_accents="unicode",
+        lowercase=True,
+        dtype=np.float32,
+    )
+
+    char_tfidf = TfidfVectorizer(
+        analyzer="char",
+        ngram_range=(3, 5),
+        min_df=2,
+        max_features=150_000,
+        sublinear_tf=True,
+        strip_accents="unicode",
+        lowercase=True,
+        dtype=np.float32,
+    )
+
+    return FeatureUnion([
+        ("word", word_tfidf),
+        ("char", char_tfidf),
+    ])
+
+
+def train_run(
+    train_csv,
+    val_csv,
+    target,
+    out_dir,
+    C=1.0,
+    max_iter=2000,
+    seed=11,
+):
+    start = time.time()
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\nTarget: {target}")
+    print(f"Train: {train_csv}")
+    print(f"Validation: {val_csv}")
+
+    # --------------------------------------------------
+    # 1. CARICAMENTO DEGLI STESSI SPLIT DI ROBERTA
+    # --------------------------------------------------
+
+    tr_txt, tr_y, tr_ids, tr_drop = read_split(
+        train_csv, target
+    )
+
+    va_txt, va_y, va_ids, va_drop = read_split(
+        val_csv, target
+    )
+
+    tr_y = np.asarray(tr_y, dtype=int)
+    va_y = np.asarray(va_y, dtype=int)
+
+    tr_txt = [str(x) for x in tr_txt]
+    va_txt = [str(x) for x in va_txt]
+
+    if len(tr_txt) == 0 or len(va_txt) == 0:
+        raise ValueError("Training o validation set vuoto.")
+
+    if len(np.unique(tr_y)) < 2:
+        raise ValueError(
+            f"Il training set di {target} contiene una sola classe."
+        )
+
+    if len(tr_txt) != len(tr_y) or len(va_txt) != len(va_y):
+        raise ValueError("Numero di testi ed etichette non coerente.")
+
+    print(
+        f"Autori train={len(tr_txt)} | "
+        f"validation={len(va_txt)}"
+    )
+    print(
+        f"Distribuzione train: "
+        f"positivi={tr_y.mean():.3f}"
+    )
+    print(
+        f"Distribuzione validation: "
+        f"positivi={va_y.mean():.3f}"
+    )
+
+    # --------------------------------------------------
+    # 2. TF-IDF
+    # --------------------------------------------------
+
+    print("Costruzione delle feature TF-IDF...")
+
+    vectorizer = build_vectorizer()
+
+    # IMPORTANTE: fit esclusivamente sul training set.
+    X_train = vectorizer.fit_transform(tr_txt)
+
+    # Validation: solo transform, mai fit.
+    X_val = vectorizer.transform(va_txt)
+
+    print(f"Feature train: {X_train.shape}")
+    print(f"Feature validation: {X_val.shape}")
+
+    # --------------------------------------------------
+    # 3. REGRESSIONE LOGISTICA
+    # --------------------------------------------------
+
+    print("Training Logistic Regression...")
+
+    clf = LogisticRegression(
+        C=C,
+        class_weight="balanced",
+        max_iter=max_iter,
+        solver="liblinear",
+        random_state=seed,
+    )
+
+    clf.fit(X_train, tr_y)
+
+    # --------------------------------------------------
+    # 4. PROBABILITÀ VALIDATION
+    # --------------------------------------------------
+
+    prob = clf.predict_proba(X_val)
+
+    # Individua la colonna corrispondente alla classe 1.
+    positive_col = list(clf.classes_).index(1)
+    val_prob = prob[:, positive_col]
+
+    # --------------------------------------------------
+    # 5. SALVATAGGIO PROBABILITÀ
+    # --------------------------------------------------
+
+    val_output = pd.DataFrame({
+        "id": [str(x) for x in va_ids],
+        "prob": val_prob,
+        "label": va_y,
+    })
+
+    if val_output["id"].duplicated().any():
+        raise ValueError("ID duplicati nel validation set.")
+
+    val_output.to_csv(
+        out_dir / "val_probs.csv",
+        index=False,
+    )
+
+    # --------------------------------------------------
+    # 6. SALVATAGGIO MODELLO
+    # --------------------------------------------------
+
+    joblib.dump(
+        {
+            "vectorizer": vectorizer,
+            "classifier": clf,
+            "target": target,
+            "C": C,
+            "seed": seed,
+        },
+        out_dir / "tfidf_lr.joblib",
+    )
+
+    # --------------------------------------------------
+    # 7. METRICHE
+    # --------------------------------------------------
+
+    metrics = calculate_metrics(va_y, val_prob)
+
+    result = {
+        "target": target,
+        "n_train_authors": len(tr_txt),
+        "n_val_authors": len(va_txt),
+        "train_rows_dropped_no_text": int(tr_drop),
+        "val_rows_dropped_no_text": int(va_drop),
+        "C": C,
+        "class_weight": "balanced",
+        "metrics_at_0.5": metrics,
+        "seconds": round(time.time() - start, 2),
+    }
+
+    (out_dir / "metrics.json").write_text(
+        json.dumps(result, indent=2),
+        encoding="utf-8",
+    )
+
+    print(
+        f"Validation AUC: "
+        f"{metrics['auc'] if metrics['auc'] is not None else 'N/A'}"
+    )
+    print(f"Validation MCC: {metrics['mcc']:.3f}")
+    print(f"Tempo: {result['seconds']} secondi")
+    print(f"Output: {out_dir}")
+
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--train_csv", required=True)
+    parser.add_argument("--val_csv", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--out", required=True)
+
+    parser.add_argument("--C", type=float, default=1.0)
+    parser.add_argument("--max_iter", type=int, default=2000)
+    parser.add_argument("--seed", type=int, default=11)
+
+    args = parser.parse_args()
+
+    train_run(
+        train_csv=args.train_csv,
+        val_csv=args.val_csv,
+        target=args.target,
+        out_dir=args.out,
+        C=args.C,
+        max_iter=args.max_iter,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()
