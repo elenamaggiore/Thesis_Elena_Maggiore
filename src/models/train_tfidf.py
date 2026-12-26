@@ -1,33 +1,12 @@
-
-"""
-train_tfidf.py
-
-Baseline TF-IDF + Logistic Regression.
-Usa gli stessi split di RoBERTa.
-
-Input:
-    train_csv
-    val_csv
-
-Output:
-    val_probs.csv
-    tfidf_lr.joblib
-    metrics.json
-
-Non usa GPU e non modifica i modelli RoBERTa.
-"""
-
+# Libraries:
 from __future__ import annotations
-
 import argparse
 import json
 import time
 from pathlib import Path
-
 import joblib
 import numpy as np
 import pandas as pd
-
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.pipeline import FeatureUnion
 from sklearn.linear_model import LogisticRegression
@@ -38,13 +17,10 @@ from sklearn.metrics import (
     matthews_corrcoef,
     roc_auc_score,
 )
-
 from chunks import read_split
 
 
 def calculate_metrics(y, prob):
-    """Metriche calcolate a livello autore, con soglia 0.5."""
-
     y = np.asarray(y, dtype=int)
     prob = np.asarray(prob, dtype=float)
     pred = (prob >= 0.5).astype(int)
@@ -65,7 +41,6 @@ def calculate_metrics(y, prob):
         "mcc": float(matthews_corrcoef(y, pred)),
     }
 
-    # AUC non è definita se validation contiene una sola classe.
     if len(np.unique(y)) == 2:
         result["auc"] = float(roc_auc_score(y, prob))
     else:
@@ -75,14 +50,6 @@ def calculate_metrics(y, prob):
 
 
 def build_vectorizer():
-    """
-    TF-IDF combinato:
-    - word n-grams: parole singole e coppie di parole
-    - char n-grams: sequenze di 3-5 caratteri
-
-    Le due rappresentazioni vengono concatenate.
-    """
-
     word_tfidf = TfidfVectorizer(
         analyzer="word",
         ngram_range=(1, 2),
@@ -129,10 +96,6 @@ def train_run(
     print(f"Train: {train_csv}")
     print(f"Validation: {val_csv}")
 
-    # --------------------------------------------------
-    # 1. CARICAMENTO DEGLI STESSI SPLIT DI ROBERTA
-    # --------------------------------------------------
-
     tr_txt, tr_y, tr_ids, tr_drop = read_split(
         train_csv, target
     )
@@ -148,51 +111,41 @@ def train_run(
     va_txt = [str(x) for x in va_txt]
 
     if len(tr_txt) == 0 or len(va_txt) == 0:
-        raise ValueError("Training o validation set vuoto.")
+        raise ValueError("Empty dataset.")
 
     if len(np.unique(tr_y)) < 2:
         raise ValueError(
-            f"Il training set di {target} contiene una sola classe."
+            f"Target {target} has only one class."
         )
 
     if len(tr_txt) != len(tr_y) or len(va_txt) != len(va_y):
-        raise ValueError("Numero di testi ed etichette non coerente.")
+        raise ValueError("Dataset length does not match")
 
     print(
-        f"Autori train={len(tr_txt)} | "
-        f"validation={len(va_txt)}"
+        f"Train authors={len(tr_txt)} | "
+        f"Validation authors={len(va_txt)}"
     )
     print(
-        f"Distribuzione train: "
-        f"positivi={tr_y.mean():.3f}"
+        f"Train distribution: "
+        f"Positive class={tr_y.mean():.3f}"
     )
     print(
-        f"Distribuzione validation: "
-        f"positivi={va_y.mean():.3f}"
+        f"Validation distribution: "
+        f"Positive class={va_y.mean():.3f}"
     )
 
-    # --------------------------------------------------
-    # 2. TF-IDF
-    # --------------------------------------------------
-
-    print("Costruzione delle feature TF-IDF...")
+    print("Building TF-IDF features...")
 
     vectorizer = build_vectorizer()
 
-    # IMPORTANTE: fit esclusivamente sul training set.
     X_train = vectorizer.fit_transform(tr_txt)
-
-    # Validation: solo transform, mai fit.
     X_val = vectorizer.transform(va_txt)
 
-    print(f"Feature train: {X_train.shape}")
-    print(f"Feature validation: {X_val.shape}")
+    print(f"Train features: {X_train.shape}")
+    print(f"Validation features: {X_val.shape}")
 
-    # --------------------------------------------------
-    # 3. REGRESSIONE LOGISTICA
-    # --------------------------------------------------
 
-    print("Training Logistic Regression...")
+    print("Training Log-Reg...")
 
     clf = LogisticRegression(
         C=C,
@@ -203,20 +156,9 @@ def train_run(
     )
 
     clf.fit(X_train, tr_y)
-
-    # --------------------------------------------------
-    # 4. PROBABILITÀ VALIDATION
-    # --------------------------------------------------
-
     prob = clf.predict_proba(X_val)
-
-    # Individua la colonna corrispondente alla classe 1.
     positive_col = list(clf.classes_).index(1)
     val_prob = prob[:, positive_col]
-
-    # --------------------------------------------------
-    # 5. SALVATAGGIO PROBABILITÀ
-    # --------------------------------------------------
 
     val_output = pd.DataFrame({
         "id": [str(x) for x in va_ids],
@@ -225,16 +167,12 @@ def train_run(
     })
 
     if val_output["id"].duplicated().any():
-        raise ValueError("ID duplicati nel validation set.")
+        raise ValueError("Duplicated IDs.")
 
     val_output.to_csv(
         out_dir / "val_probs.csv",
         index=False,
     )
-
-    # --------------------------------------------------
-    # 6. SALVATAGGIO MODELLO
-    # --------------------------------------------------
 
     joblib.dump(
         {
@@ -247,10 +185,7 @@ def train_run(
         out_dir / "tfidf_lr.joblib",
     )
 
-    # --------------------------------------------------
-    # 7. METRICHE
-    # --------------------------------------------------
-
+ 
     metrics = calculate_metrics(va_y, val_prob)
 
     result = {
