@@ -13,8 +13,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from ..eval.metrics import val_metrics
-from src.data.seq_data import (STRATEGY_PREPROCESSING, TokenCache, W2VSpace, build_blocks,
-                      read_text_csv, subsample_authors)
+from src.data.seq_data import (
+    STRATEGY_PREPROCESSING,
+    TokenCache,
+    W2VSpace,
+    build_blocks,
+    read_text_csv,
+    subsample_authors,
+    train_w2v_trainset
+)
 
 # Config class for the CNN's architecture
 @dataclass
@@ -201,7 +208,7 @@ def aggregate_by_author(block_probabilities, labels, metadata):
 
 # Main training function
 def train_cnn(train_csv, val_csv, target: str, out_dir, cfg: Config, strategy: str,
-              space: W2VSpace, cache: TokenCache, test_csv=None, save_weights: bool = True) -> dict:
+              w2v_dir, cache: TokenCache, test_csv=None, save_weights: bool = True) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     set_seed(cfg.seed)
@@ -215,14 +222,42 @@ def train_cnn(train_csv, val_csv, target: str, out_dir, cfg: Config, strategy: s
     kind = STRATEGY_PREPROCESSING[strategy]
     kmax = max(kernel_sizes)
 
+
     # Datasets
-    tr_df = subsample_authors(read_text_csv(train_csv, target), cfg.max_authors, cfg.seed)
-    va_df = subsample_authors(read_text_csv(val_csv, target),
-                              max(cfg.max_authors // 4, 50) if cfg.max_authors else 0, cfg.seed)
-    Xtr, ytr, meta_tr = build_blocks(tr_df, space, kind, cache, cfg.chunk_size, cfg.max_chunks, kmax)
-    Xva, yva, meta_va = build_blocks(va_df, space, kind, cache, cfg.chunk_size, cfg.max_chunks, kmax)
-    if not Xtr or not Xva:
-        raise ValueError("Empty set")
+    tr_df = subsample_authors(
+        read_text_csv(train_csv, target),
+        cfg.max_authors,
+        cfg.seed
+    )
+    va_df = subsample_authors(
+        read_text_csv(val_csv, target),
+        max(cfg.max_authors // 4, 50) if cfg.max_authors else 0,
+        cfg.seed
+    )
+
+    # Word2Vec on train set
+    w2v_info = train_w2v_trainset(
+        train_texts=tr_df["text"],
+        kind=kind,
+        out_dir=w2v_dir,
+        vector_size=300,
+        window=5,
+        min_count=5,
+        epochs=10,
+        sg=0,
+        seed=cfg.seed
+    )
+
+    space = W2VSpace(w2v_dir)
+
+    Xtr, ytr, meta_tr = build_blocks(
+        tr_df, space, kind, cache,
+        cfg.chunk_size, cfg.max_chunks, kmax
+    )
+    Xva, yva, meta_va = build_blocks(
+        va_df, space, kind, cache,
+        cfg.chunk_size, cfg.max_chunks, kmax
+    )
 
     # Label checks
     train_author_labels = validate_author_labels(ytr, meta_tr)

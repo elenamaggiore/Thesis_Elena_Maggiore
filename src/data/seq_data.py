@@ -7,7 +7,10 @@ import pickle
 from pathlib import Path
 import numpy as np
 import pandas as pd
+from gensim.models import Word2Vec
+from gensim.models.word2vec import LineSentence
 
+# Configs
 STRATEGY_PREPROCESSING = {
     "paper_leaky": "full",
     "noleak_full": "full",
@@ -15,7 +18,6 @@ STRATEGY_PREPROCESSING = {
     "no_oversampling": "full",
     "undersampling": "full",
 }
-
 MASKINGS = ["none", "limited", "full", "llm"]
 STRATEGIES = list(STRATEGY_PREPROCESSING)
 DATASET_TARGETS = {
@@ -24,7 +26,7 @@ DATASET_TARGETS = {
                  "agreeableness", "neuroticism"],
 }
 
-
+# Gets preprocessor from preprocess.py
 def get_pre(kind: str):
     try:
         from src.features.preprocess import get_preprocessor
@@ -33,9 +35,7 @@ def get_pre(kind: str):
     return get_preprocessor(kind)
 
 
-# ---------------------------------------------------------------------------
-# Lettura dei CSV (stesso formato di TF-IDF / RoBERTa)
-# ---------------------------------------------------------------------------
+# Splits documents into comments
 def split_comments(x) -> list[str]:
     if not isinstance(x, str):
         return []
@@ -52,18 +52,18 @@ def split_comments(x) -> list[str]:
     return [s] if s else []
 
 
+# Loads dataset, validation check for columns, drops empty comments, returns empty dataframe
 def read_text_csv(path, target: str) -> pd.DataFrame:
-    """Colonne restituite: text, author, source_author, y."""
     df = pd.read_csv(path, low_memory=False)
     for c in ("text", "author"):
         if c not in df.columns:
-            raise KeyError(f"{path}: manca la colonna '{c}'")
+            raise KeyError(f"Column {c} missing")
     if target in df.columns:
         lcol = target
     elif "y" in df.columns:
         lcol = "y"
     else:
-        raise KeyError(f"{path}: manca la colonna label '{target}' (o 'y')")
+        raise KeyError(f"Column {target} missing")
 
     df = df[df["text"].map(lambda v: len(split_comments(v)) > 0)].reset_index(drop=True)
     author = df["author"].astype(str)
@@ -74,13 +74,12 @@ def read_text_csv(path, target: str) -> pd.DataFrame:
         src = author.str.split("#syn").str[0]
     y = df[lcol].astype(float).round().astype(int).to_numpy()
     if not set(np.unique(y)) <= {0, 1}:
-        raise ValueError(f"{path}: label non binaria in '{lcol}'")
+        raise ValueError(f"A label in {lcol} is non binary")
     return pd.DataFrame({"text": df["text"].astype(str), "author": author,
                          "source_author": src, "y": y})
 
-
+# Sample a smaller portion of authors
 def subsample_authors(df: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
-    """Sottocampiona AUTORI (non righe): tiene anche i sintetici degli autori scelti."""
     if not n:
         return df
     srcs = sorted(df["source_author"].unique())
@@ -91,51 +90,73 @@ def subsample_authors(df: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
     return df[df["source_author"].isin(keep)].reset_index(drop=True)
 
 
-# ---------------------------------------------------------------------------
-# Word2Vec globale
-# ---------------------------------------------------------------------------
-def train_global_w2v(texts, kind: str, out_dir, vector_size: int = 300, window: int = 5,
-                     min_count: int = 5, epochs: int = 10, sg: int = 0,
-                     workers: int | None = None, seed: int = 42, max_sent_len: int = 500) -> dict:
-    """Addestra Word2Vec su `texts` (un documento per autore). Un COMMENTO = una frase.
-    Le frasi sono scritte su disco e lette in streaming: memoria costante."""
-    from gensim.models import Word2Vec
-    from gensim.models.word2vec import LineSentence
+# Word2Vec on training set
+def train_w2v_trainset(train_texts, kind: str, out_dir,
+                       vector_size: int = 300, window: int = 5,
+                       min_count: int = 5, epochs: int = 10, sg: int = 0,
+                       workers: int | None = None, seed: int = 42,
+                       max_sent_len: int = 500) -> dict:
 
     pre = get_pre(kind)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    corpus = out_dir / "corpus.txt"
+
+    corpus = out_dir / "train_text.txt"
     n_sent = n_tok = 0
+
     with open(corpus, "w", encoding="utf-8") as f:
-        for text in texts:
+        for text in train_texts:
             for c in split_comments(text):
                 toks = pre(c)
+
                 if len(toks) < 2:
                     continue
+
                 toks = toks[:max_sent_len]
                 f.write(" ".join(toks) + "\n")
+
                 n_sent += 1
                 n_tok += len(toks)
-    if n_sent == 0:
-        raise ValueError("Corpus vuoto: nessuna frase per Word2Vec")
 
-    model = Word2Vec(sentences=LineSentence(str(corpus)), vector_size=vector_size,
-                     window=window, min_count=min_count, workers=workers or os.cpu_count() or 4,
-                     epochs=epochs, sg=sg, seed=seed)
+    if n_sent == 0:
+        raise ValueError("Empty comments list")
+
+    model = Word2Vec(
+        sentences=LineSentence(str(corpus)),
+        vector_size=vector_size,
+        window=window,
+        min_count=min_count,
+        workers=workers or os.cpu_count() or 4,
+        epochs=epochs,
+        sg=sg,
+        seed=seed
+    )
+
     model.wv.save(str(out_dir / "w2v.kv"))
-    info = {"kind": kind, "sentences": n_sent, "tokens": n_tok,
-            "vocab": len(model.wv.key_to_index), "vector_size": vector_size,
-            "window": window, "min_count": min_count, "epochs": epochs, "sg": sg}
-    (out_dir / "info.json").write_text(json.dumps(info, indent=2))
+
+    info = {
+        "kind": kind,
+        "training_only": True,
+        "sentences": n_sent,
+        "tokens": n_tok,
+        "vocab": len(model.wv.key_to_index),
+        "vector_size": vector_size,
+        "window": window,
+        "min_count": min_count,
+        "epochs": epochs,
+        "sg": sg
+    }
+
+    (out_dir / "info.json").write_text(
+        json.dumps(info, indent=2)
+    )
+
     corpus.unlink(missing_ok=True)
+
     return info
 
-
+# Word2Vec class: embedding matrix, standardisation, padding
 class W2VSpace:
-    """Vocabolario + matrice di embedding (riga 0 = padding, tutta zeri).
-    Le colonne sono standardizzate sul vocabolario (sostituisce la vecchia standardizzazione)."""
-
     def __init__(self, w2v_dir):
         from gensim.models import KeyedVectors
         self.dir = str(w2v_dir)
@@ -149,11 +170,8 @@ class W2VSpace:
         self.matrix = np.vstack([np.zeros((1, self.dim), np.float32), (vec - mu) / sd]).astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Tokenizzazione con cache
-# ---------------------------------------------------------------------------
+# Tokenisation
 class TokenCache:
-    """testo -> array di ID (troncato a max_tokens). Persistente su disco."""
 
     def __init__(self, path=None):
         self.path = Path(path) if path else None
@@ -164,7 +182,7 @@ class TokenCache:
                 self.d = pickle.load(f)
 
     def get(self, text: str, max_tokens: int, make):
-        k = hashlib.sha1(f"{max_tokens}|{text}".encode("utf-8")).hexdigest()
+        k = hashlib.sha1(f"{max_tokens}||{self.path}{text}".encode("utf-8")).hexdigest()
         v = self.d.get(k)
         if v is None:
             v = make(text)
@@ -181,9 +199,8 @@ class TokenCache:
         os.replace(tmp, self.path)
         self.dirty = False
 
-
+# Processes comments from documents
 def doc_to_ids(text: str, pre, w2i: dict, max_tokens: int) -> np.ndarray:
-    """Preprocessa commento per commento, tiene i token nel vocabolario, tronca."""
     ids = []
     for c in split_comments(text):
         for t in pre(c):
@@ -194,11 +211,8 @@ def doc_to_ids(text: str, pre, w2i: dict, max_tokens: int) -> np.ndarray:
             break
     return np.asarray(ids[:max_tokens], dtype=np.int32)
 
-
+# Chunks builder
 def chunk_ids(ids: np.ndarray, chunk_size: int, min_len: int) -> list[np.ndarray]:
-    """Blocchi consecutivi senza overlap. L'ultimo blocco troppo corto viene scartato
-    (se non e' l'unico). Un blocco piu' corto del kernel massimo viene riempito con PAD:
-    cosi' NESSUN autore sparisce (gli ID restano uguali tra target e seed)."""
     chunks = [ids[i:i + chunk_size] for i in range(0, len(ids), chunk_size)]
     if len(chunks) > 1 and len(chunks[-1]) < chunk_size // 4:
         chunks.pop()
@@ -211,10 +225,9 @@ def chunk_ids(ids: np.ndarray, chunk_size: int, min_len: int) -> list[np.ndarray
         out.append(c.astype(np.int32))
     return out
 
-
+# Batches builder
 def build_blocks(df: pd.DataFrame, space: W2VSpace, kind: str, cache: TokenCache,
                  chunk_size: int, max_chunks: int, min_len: int):
-    """Ritorna (sequenze di ID, label, metadata) per ogni blocco."""
     pre = get_pre(kind)
     max_tokens = chunk_size * max_chunks
     make = lambda t: doc_to_ids(t, pre, space.w2i, max_tokens)

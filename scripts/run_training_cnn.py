@@ -10,7 +10,13 @@ from dataclasses import asdict, replace
 from pathlib import Path
 import numpy as np
 from ..src.models.cnn import Config, train_cnn
-from ..src.data.seq_data import (DATASET_TARGETS, MASKINGS, STRATEGIES, STRATEGY_PREPROCESSING,TokenCache, W2VSpace)
+from ..src.data.seq_data import (
+    DATASET_TARGETS,
+    MASKINGS,
+    STRATEGIES,
+    STRATEGY_PREPROCESSING,
+    TokenCache
+)
 
 # Configs
 GRID = {
@@ -30,12 +36,6 @@ def paths(data_root, masking, dataset, target, strategy):
     d = Path(data_root) / masking / dataset / target / strategy
     return d / "train_text.csv", d / "val_text.csv"
 
-def load_group(w2v_root, masking, dataset, kind):
-    d = Path(w2v_root) / masking / dataset / kind
-    if not (d / "w2v.kv").exists():
-        return None, None
-    return W2VSpace(d), TokenCache(d / "tokens_cache.pkl")
-
 def append_row(path, fields, row):
     new = not Path(path).exists()
     with open(path, "a", newline="", encoding="utf-8") as f:
@@ -45,35 +45,53 @@ def append_row(path, fields, row):
         w.writerow(row)
 
 # Train a single model
-def run_one(args, cfg, masking, dataset, target, strategy, out_dir, space, cache, save_weights=True):
+def run_one(args, cfg, masking, dataset, target, strategy, out_dir,
+            save_weights=True):
+
     tr, va = paths(args.data_root, masking, dataset, target, strategy)
+
     if not tr.exists() or not va.exists():
         return None, "Missing CSV"
     if (Path(out_dir) / "metrics.json").exists() and not args.overwrite:
-        return json.loads((Path(out_dir) / "metrics.json").read_text()), "Model already trained"
-    res = train_cnn(tr, va, target, out_dir, cfg, strategy, space, cache, save_weights=save_weights)
-    return res, "ok"
+        return json.loads(
+            (Path(out_dir) / "metrics.json").read_text()
+        ), "Model already trained"
+
+    w2v_dir = Path(out_dir) / "w2v"
+    w2v_dir.mkdir(parents=True, exist_ok=True)
+
+    cache_path = w2v_dir / "tokens_cache.pkl"
+    cache_path.unlink(missing_ok=True)
+    cache = TokenCache(cache_path)
+
+    res = train_cnn(
+        tr, va, target, out_dir, cfg, strategy,
+        w2v_dir, cache,
+        save_weights=save_weights
+    )
+
+    cache.save()
+    return res
+
 
 # Fine tuning on a parameter grid, best average AUC is best config
 def tune(args, base):
     out = Path(f"{args.out_prefix}_tune")
     out.mkdir(parents=True, exist_ok=True)
-    kind = STRATEGY_PREPROCESSING[PILOT["strategy"]]
-    groups = {ds: load_group(args.w2v_root, PILOT["masking"], ds, kind) for ds in DATASET_TARGETS}
     combos = [dict(zip(GRID, v)) for v in itertools.product(*GRID.values())]
     rows = []
     for ci, params in enumerate(combos):
         cfg = replace(base, **params, seed=args.seeds[0], max_authors=args.max_authors)
         aucs = []
         for ds, targets in PILOT["targets"].items():
-            space, cache = groups[ds]
-            if space is None:
-                continue
             for t in targets:
                 od = out / f"cfg{ci}" / ds / t
                 try:
-                    res, _ = run_one(args, cfg, PILOT["masking"], ds, t, PILOT["strategy"], od,
-                                     space, cache, save_weights=False)
+                    res, _ = run_one(
+                        args, cfg, PILOT["masking"], ds, t,
+                        PILOT["strategy"], od,
+                        save_weights=False
+                    )
                     if res is not None:
                         aucs.append(res["val"]["auc"])
                 except Exception:
@@ -81,9 +99,6 @@ def tune(args, base):
         mean_auc = float(np.nanmean(aucs)) if aucs else float("nan")
         rows.append({"cfg": ci, **params, "mean_val_auc": mean_auc, "n_runs": len(aucs)})
         print(f"Config {ci} {params} -> avg AUC {mean_auc:.4f} ({len(aucs)} run)", flush=True)
-    for g in groups.values():
-        if g[1] is not None:
-            g[1].save()
     valid = [r for r in rows if not np.isnan(r["mean_val_auc"])]
     if not valid:
         raise RuntimeError("No valid runs")
@@ -135,10 +150,6 @@ def main():
                 strategies = [s for s in args.strategies if STRATEGY_PREPROCESSING[s] == kind]
                 if not strategies:
                     continue
-                space, cache = load_group(args.w2v_root, masking, dataset, kind)
-                if space is None:
-                    print(f"Missing Word2Vec: {masking}/{dataset}/{kind}")
-                    continue
                 for strategy in strategies:
                     for target in targets:
                         for seed in args.seeds:
@@ -147,8 +158,10 @@ def main():
                             name = f"{masking}|{dataset}|{target}|{strategy}|s{seed}"
                             try:
                                 print(f"\n[{name}]", flush=True)
-                                res, status = run_one(args, cfg, masking, dataset, target, strategy,
-                                                      od, space, cache)
+                                res, status = run_one(
+                                    args, cfg, masking, dataset, target,
+                                    strategy, od
+                                )
                                 if res is None or status != "ok":
                                     n_skip += 1
                                     print(f"   {status}")
@@ -166,9 +179,6 @@ def main():
                                 n_fail += 1
                                 traceback.print_exc()
                                 append_row(failed, ["run", "error"], {"run": name, "error": repr(exc)})
-                    cache.save()
-                cache.save()
-                del space, cache
     print(f"\Completed = {n_done} skipped = {n_skip} failed = {n_fail} "
           f"Complete in {(time.time() - t_all) / 3600:.1f} hours")
 

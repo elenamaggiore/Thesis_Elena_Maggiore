@@ -1,54 +1,15 @@
-"""
-evaluate.py  (versione per split di validation DIVERSI tra target)
-
-Valutazione offline sulle sole val_probs.csv. Non richiede GPU, non rilancia
-training, non legge test_probs.csv.
-
-PERCHE' QUESTA VERSIONE
------------------------
-Lo split train/validation e' stratificato sul singolo target: autori e dimensione
-della validation possono coincidere, ma gli autori di validation cambiano da
-target a target. Non esiste quindi un insieme di autori comune a tutti i target
-(l'intersezione di quattro split al 20% e' di poche decine di autori).
-
-Scelte:
-- ogni target e' valutato sulla PROPRIA validation (tutti i suoi autori);
-- soglia scelta per target (MCC massimo) sulla propria validation;
-- metriche "combinate" = media delle metriche dei target del dataset;
-- bootstrap: ogni target e' ricampionato in modo INDIPENDENTE; la combinata e'
-  la media dei target ad ogni iterazione; la differenza MBTI - Big Five usa
-  ricampionamenti indipendenti. Poiche' gli split dei target si sovrappongono in
-  parte, l'IC della media e' approssimato;
-- exact_match NON e' definito sulla validation (autori diversi per target):
-  la colonna resta NaN. Va calcolato sul test Final, dove gli autori sono gli stessi;
-- le probabilita' dei seed sono mediate per autore (stessi ID tra seed, altrimenti errore).
-
-Output:
-- val_per_target.csv, val_combined.csv, val_thresholds.csv,
-  val_bootstrap_ci.csv, val_ranking.csv, skipped_configurations.csv
-
-Esempio:
-python evaluate.py \
-    --ckpt Models_cnn_v2_s11 Models_cnn_v2_s12 Models_cnn_v2_s13 \
-    --out validation_results_cnn_v2 \
-    --n_boot 2000
-"""
-
+# Libraries
 from __future__ import annotations
-
 import argparse
 import warnings
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
-
 from metrics import METRICS, binary_metrics, select_threshold
-
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
+# Configs
 MASKINGS = ["none", "limited", "full", "llm"]
-
 STRATEGIES = [
     "paper_leaky",
     "noleak_full",
@@ -56,7 +17,6 @@ STRATEGIES = [
     "no_oversampling",
     "undersampling",
 ]
-
 TARGETS = {
     "mbti": ["introverted", "intuitive", "thinking", "perceiving"],
     "big_five": [
@@ -67,22 +27,12 @@ TARGETS = {
         "neuroticism",
     ],
 }
-
 COMBINED_METRICS = METRICS + ["exact_match"]
 
 
-# =========================================================
-# 1. DATA LOADING (un target alla volta)
-# =========================================================
+# Loading targets
 
 def load_target(roots, masking, dataset, target, strategy):
-    """
-    Carica val_probs.csv di un target da tutti i seed e media per autore.
-
-    Ritorna (y, p, n_seeds) oppure None se non esiste nessun file.
-    Verifica ID unici, probabilita' in [0,1], label binarie, stessi autori
-    e stesse label tra seed.
-    """
     frames = []
 
     for root in roots:
