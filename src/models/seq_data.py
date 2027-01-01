@@ -1,26 +1,13 @@
-"""
-seq_data.py  (nessuna dipendenza da torch)
-
-Livello dati della CNN sequenziale:
-  - Word2Vec GLOBALE (uno per masking x dataset x tipo di preprocessing),
-    addestrato su tutti i documenti reali, un commento = una frase;
-  - tokenizzazione dei documenti con cache su disco (la stessa tokenizzazione
-    serve a tutti i target, strategie e seed);
-  - ogni documento diventa una lista di blocchi di ID (non di vettori):
-    gli embedding vengono cercati dentro la rete (nn.Embedding congelato).
-"""
+# Libraries
 from __future__ import annotations
-
 import hashlib
 import json
 import os
 import pickle
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
 
-# Deve restare allineato con strategies.py (campo `preprocessing`).
 STRATEGY_PREPROCESSING = {
     "paper_leaky": "full",
     "noleak_full": "full",
@@ -39,10 +26,9 @@ DATASET_TARGETS = {
 
 
 def get_pre(kind: str):
-    """Funzione testo -> lista di token (preprocess.py del repository)."""
     try:
         from src.features.preprocess import get_preprocessor
-    except ImportError:  # se lanci gli script da dentro src/
+    except ImportError:
         from features.preprocess import get_preprocessor
     return get_preprocessor(kind)
 

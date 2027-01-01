@@ -19,7 +19,8 @@ from sklearn.metrics import (
 )
 from chunks import read_split
 
-
+# This function turns probabilities into binary predictions and calculates accuracy, balanced accuracy,
+# macro F1, positive F1 and mcc.
 def calculate_metrics(y, prob):
     y = np.asarray(y, dtype=int)
     prob = np.asarray(prob, dtype=float)
@@ -48,7 +49,7 @@ def calculate_metrics(y, prob):
 
     return result
 
-
+# This functions creates the TF-IDF vectorisers, one using words and the other using characters, then performs the union.
 def build_vectorizer():
     word_tfidf = TfidfVectorizer(
         analyzer="word",
@@ -77,7 +78,7 @@ def build_vectorizer():
         ("char", char_tfidf),
     ])
 
-
+# This function trains one model.
 def train_run(
     train_csv,
     val_csv,
@@ -216,6 +217,7 @@ def train_run(
     return result
 
 
+# Main
 def main():
     parser = argparse.ArgumentParser()
 

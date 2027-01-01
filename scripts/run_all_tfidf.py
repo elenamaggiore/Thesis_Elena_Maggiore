@@ -1,28 +1,13 @@
-
-"""
-run_all_tfidf.py
-
-Esegue automaticamente TF-IDF + Logistic Regression
-per tutte le combinazioni di masking, dataset, target e strategy.
-
-Salta:
-- combinazioni con train/validation CSV mancanti;
-- esperimenti già completati, salvo --overwrite.
-
-Non usa GPU.
-"""
-
+# Libraries
 from __future__ import annotations
-
 import argparse
 import subprocess
 import sys
 import time
 from pathlib import Path
-
 import pandas as pd
 
-
+# Config options
 MASKINGS = [
     "none",
     "limited",
@@ -54,33 +39,27 @@ TARGETS = {
     ],
 }
 
-
+# Main
 def main():
-
     parser = argparse.ArgumentParser()
-
     parser.add_argument(
         "--data_root",
         required=True,
-        help="Cartella radice contenente gli split train/validation.",
     )
 
     parser.add_argument(
         "--out",
         default="TFIDF",
-        help="Cartella in cui salvare i risultati.",
     )
 
     parser.add_argument(
         "--train_template",
-        default="{data_root}/{masking}/{dataset}/{target}/{strategy}/train.csv",
-        help="Template del percorso del CSV di training.",
+        default="{data_root}/{masking}/{dataset}/{target}/{strategy}/train_text.csv",
     )
 
     parser.add_argument(
         "--val_template",
-        default="{data_root}/{masking}/{dataset}/{target}/{strategy}/val.csv",
-        help="Template del percorso del CSV di validation.",
+        default="{data_root}/{masking}/{dataset}/{target}/{strategy}/val_text.csv",
     )
 
     parser.add_argument(
@@ -104,14 +83,11 @@ def main():
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Riesegue anche esperimenti già completati.",
     )
 
     args = parser.parse_args()
-
     data_root = Path(args.data_root).resolve()
     output_root = Path(args.out).resolve()
-
     output_root.mkdir(parents=True, exist_ok=True)
 
     total = sum(
@@ -119,31 +95,24 @@ def main():
         for dataset in TARGETS
     ) * len(MASKINGS) * len(STRATEGIES)
 
-    completed = []
-    skipped = []
-    failed = []
+# Start of the for cycles (masking, targets, strategies)
+    completed=[]
+    skipped=[]
+    failed=[]
+    start_all=time.time()
+    current=0
 
-    start_all = time.time()
-    current = 0
-
-    print("=" * 75)
     print("TF-IDF + LOGISTIC REGRESSION")
-    print("=" * 75)
     print(f"Data root: {data_root}")
     print(f"Output:    {output_root}")
-    print(f"Esperimenti previsti: {total}")
-    print("=" * 75)
+    print(f"Total models: {total}")
 
     for masking in MASKINGS:
-
         for dataset, targets in TARGETS.items():
-
             for target in targets:
-
                 for strategy in STRATEGIES:
 
                     current += 1
-
                     values = {
                         "data_root": str(data_root),
                         "masking": masking,
@@ -178,10 +147,6 @@ def main():
                     print("\n" + "-" * 75)
                     print(f"[{current}/{total}] {name}")
 
-                    # --------------------------------------
-                    # Controllo file di input
-                    # --------------------------------------
-
                     missing = []
 
                     if not train_csv.exists():
@@ -192,7 +157,7 @@ def main():
 
                     if missing:
 
-                        print("SKIPPED: file mancanti.")
+                        print("Missing files, skipped")
 
                         for path in missing:
                             print(f"  - {path}")
@@ -208,14 +173,9 @@ def main():
 
                         continue
 
-                    # --------------------------------------
-                    # Salta esperimenti già completati
-                    # --------------------------------------
 
                     if val_output.exists() and not args.overwrite:
-
-                        print("SKIPPED: risultato già presente.")
-
+                        print("Already completed, skipped")
                         skipped.append({
                             "masking": masking,
                             "dataset": dataset,
@@ -227,9 +187,6 @@ def main():
 
                         continue
 
-                    # --------------------------------------
-                    # Comando di training
-                    # --------------------------------------
 
                     command = [
                         sys.executable,
@@ -243,7 +200,7 @@ def main():
                         "--seed", str(args.seed),
                     ]
 
-                    print("Avvio TF-IDF...")
+                    print("Running...")
 
                     try:
 
@@ -254,8 +211,7 @@ def main():
 
                         if not val_output.exists():
                             raise RuntimeError(
-                                "Training terminato ma val_probs.csv "
-                                "non trovato."
+                                "val_probs.csv not found"
                             )
 
                         completed.append({
@@ -281,7 +237,6 @@ def main():
                         })
 
                     except Exception as exc:
-
                         print(f"FAILED: {exc}")
 
                         failed.append({
@@ -292,20 +247,15 @@ def main():
                             "error": str(exc),
                         })
 
-    # ------------------------------------------
-    # Salvataggio riepiloghi
-    # ------------------------------------------
-
+# Output
     pd.DataFrame(completed).to_csv(
         output_root / "completed.csv",
         index=False,
     )
-
     pd.DataFrame(skipped).to_csv(
         output_root / "skipped.csv",
         index=False,
     )
-
     pd.DataFrame(failed).to_csv(
         output_root / "failed.csv",
         index=False,
@@ -313,21 +263,14 @@ def main():
 
     elapsed = time.time() - start_all
 
-    print("\n" + "=" * 75)
-    print("RIEPILOGO FINALE")
-    print("=" * 75)
-    print(f"Esperimenti previsti: {total}")
-    print(f"Completati:           {len(completed)}")
-    print(f"Saltati:              {len(skipped)}")
-    print(f"Falliti:              {len(failed)}")
-    print(f"Tempo totale:         {elapsed / 60:.1f} minuti")
-    print("=" * 75)
 
-    print(f"Riepilogo: {output_root}")
+    print(f"Models run: {total}")
+    print(f"Completed:           {len(completed)}")
+    print(f"Skipped:              {len(skipped)}")
+    print(f"Failed:              {len(failed)}")
+    print(f"Time elapsed:         {elapsed / 60:.1f} mins")
 
-    if failed:
-        print("\nATTENZIONE: alcuni esperimenti sono falliti.")
-        print(f"Controlla: {output_root / 'failed.csv'}")
+    print(f"Results saved in {output_root}")
 
 
 if __name__ == "__main__":

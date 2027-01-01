@@ -1,24 +1,5 @@
-"""
-run_training_cnn.py
-
-Lancia la CNN v2 su tutte le combinazioni masking x dataset x target x strategia
-(x seed). Pensato per girare SENZA supervisione:
-  - non si ferma agli errori (li scrive in failed.csv e va avanti);
-  - salta le run gia' complete (metrics.json presente): rilanciabile dopo un'interruzione;
-  - scrive training_summary.csv riga per riga;
-  - con --tune sceglie prima gli iperparametri su un setting pilota e poi li congela.
-
-Prerequisito:  python train_w2v_global.py --data_root ... --out W2V_global
-
-Esempio completo (tuning + 3 seed):
-python run_training_cnn.py --data_root Datasets_ready_to_train --w2v_root W2V_global \
-    --out_prefix Models_cnn_v2 --seeds 11 12 13 --tune
-
-Prova rapida (pochi minuti):
-python run_training_cnn.py ... --seeds 11 --max_authors 200 --maskings full --strategies no_oversampling
-"""
+# Libraries
 from __future__ import annotations
-
 import argparse
 import csv
 import itertools
@@ -27,9 +8,10 @@ import time
 import traceback
 from dataclasses import asdict, replace
 from pathlib import Path
-
 import numpy as np
-
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+from models.cnn import Config, train_cnn
 from cnn import Config, train_cnn
 from seq_data import (DATASET_TARGETS, MASKINGS, STRATEGIES, STRATEGY_PREPROCESSING,
                       TokenCache, W2VSpace)
