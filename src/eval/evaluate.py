@@ -1,107 +1,515 @@
-"""Valutazione sul test `final`: ensemble di checkpoint, metriche per task e bootstrap appaiato.
-
-Ensemble = model averaging (Christian et al.): si fa la media delle probabilita' per autore
-di piu' modelli identici addestrati con seed diversi. Le metriche sono calcolate sulle
-probabilita' medie (soglia 0.5).
 """
+evaluate.py  (versione per split di validation DIVERSI tra target)
+
+Valutazione offline sulle sole val_probs.csv. Non richiede GPU, non rilancia
+training, non legge test_probs.csv.
+
+PERCHE' QUESTA VERSIONE
+-----------------------
+Lo split train/validation e' stratificato sul singolo target: autori e dimensione
+della validation possono coincidere, ma gli autori di validation cambiano da
+target a target. Non esiste quindi un insieme di autori comune a tutti i target
+(l'intersezione di quattro split al 20% e' di poche decine di autori).
+
+Scelte:
+- ogni target e' valutato sulla PROPRIA validation (tutti i suoi autori);
+- soglia scelta per target (MCC massimo) sulla propria validation;
+- metriche "combinate" = media delle metriche dei target del dataset;
+- bootstrap: ogni target e' ricampionato in modo INDIPENDENTE; la combinata e'
+  la media dei target ad ogni iterazione; la differenza MBTI - Big Five usa
+  ricampionamenti indipendenti. Poiche' gli split dei target si sovrappongono in
+  parte, l'IC della media e' approssimato;
+- exact_match NON e' definito sulla validation (autori diversi per target):
+  la colonna resta NaN. Va calcolato sul test Final, dove gli autori sono gli stessi;
+- le probabilita' dei seed sono mediate per autore (stessi ID tra seed, altrimenti errore).
+
+Output:
+- val_per_target.csv, val_combined.csv, val_thresholds.csv,
+  val_bootstrap_ci.csv, val_ranking.csv, skipped_configurations.csv
+
+Esempio:
+python evaluate.py \
+    --ckpt Models_cnn_v2_s11 Models_cnn_v2_s12 Models_cnn_v2_s13 \
+    --out validation_results_cnn_v2 \
+    --n_boot 2000
+"""
+
 from __future__ import annotations
 
-import hashlib
-import json
+import argparse
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .metrics import (METRICS, bootstrap_indices, bootstrap_metrics, ci95, mean_over_tasks,
-                      paired_difference, task_metrics)
+from metrics import METRICS, binary_metrics, select_threshold
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+MASKINGS = ["none", "limited", "full", "llm"]
+
+STRATEGIES = [
+    "paper_leaky",
+    "noleak_full",
+    "noleak_minimal",
+    "no_oversampling",
+    "undersampling",
+]
+
+TARGETS = {
+    "mbti": ["introverted", "intuitive", "thinking", "perceiving"],
+    "big_five": [
+        "openness",
+        "conscientiousness",
+        "extraversion",
+        "agreeableness",
+        "neuroticism",
+    ],
+}
+
+COMBINED_METRICS = METRICS + ["exact_match"]
 
 
-def _key(authors) -> str:
-    return hashlib.sha1("|".join(map(str, authors)).encode("utf-8")).hexdigest()
+# =========================================================
+# 1. DATA LOADING (un target alla volta)
+# =========================================================
+
+def load_target(roots, masking, dataset, target, strategy):
+    """
+    Carica val_probs.csv di un target da tutti i seed e media per autore.
+
+    Ritorna (y, p, n_seeds) oppure None se non esiste nessun file.
+    Verifica ID unici, probabilita' in [0,1], label binarie, stessi autori
+    e stesse label tra seed.
+    """
+    frames = []
+
+    for root in roots:
+        path = (Path(root) / masking / dataset / target / strategy
+                / "val_probs.csv")
+        if not path.exists():
+            continue
+
+        df = pd.read_csv(path, dtype={"id": str})
+
+        if not {"id", "prob", "label"}.issubset(df.columns):
+            raise ValueError(f"Missing columns in {path}")
+
+        df = df[["id", "prob", "label"]].copy()
+
+        if df["id"].isna().any():
+            raise ValueError(f"Missing IDs in {path}")
+        if df["id"].duplicated().any():
+            raise ValueError(f"Duplicate IDs in {path}")
+
+        df["prob"] = pd.to_numeric(df["prob"], errors="raise")
+        if not np.isfinite(df["prob"]).all():
+            raise ValueError(f"Invalid probabilities in {path}")
+        if not df["prob"].between(0, 1).all():
+            raise ValueError(f"Probabilities outside [0,1] in {path}")
+
+        df["label"] = pd.to_numeric(df["label"], errors="raise")
+        if not df["label"].isin([0, 1]).all():
+            raise ValueError(f"Non-binary labels in {path}")
+        df["label"] = df["label"].astype(int)
+
+        frames.append(df)
+
+    if not frames:
+        return None
+
+    reference = set(frames[0]["id"])
+    for frame in frames[1:]:
+        if set(frame["id"]) != reference:
+            raise ValueError(
+                "Different author IDs across seeds: "
+                f"{masking}/{dataset}/{target}/{strategy}"
+            )
+
+    allf = pd.concat(frames, ignore_index=True)
+
+    if (allf.groupby("id")["label"].nunique() > 1).any():
+        raise ValueError(
+            "Inconsistent labels across seeds: "
+            f"{masking}/{dataset}/{target}/{strategy}"
+        )
+
+    g = (
+        allf.groupby("id", sort=True)
+        .agg(prob=("prob", "mean"), label=("label", "first"))
+    )
+
+    return (
+        g["label"].to_numpy(dtype=int),
+        g["prob"].to_numpy(dtype=float),
+        len(frames),
+    )
 
 
-def ensemble_predictions(ckpts, test_frame: pd.DataFrame, *, device=None, batch_size: int = 32,
-                         recompute: bool = False):
-    """Ritorna (autori, P media, config). Le predizioni di ogni checkpoint sono messe in
-    <ckpt>/test_probs.npz e riusate se il test e' lo stesso."""
-    from ..models.roberta import predict_frame        # import pesante (torch) solo qui
-    cfgs = [json.loads((Path(c) / "config.json").read_text()) for c in ckpts]
-    ref = cfgs[0]
-    for c, cfg in zip(ckpts, cfgs):
-        for k in ("level", "strategy", "dataset", "targets"):
-            if cfg[k] != ref[k]:
-                raise ValueError(f"{c}: {k}={cfg[k]!r} diverso dagli altri checkpoint ({ref[k]!r}): "
-                                 f"un ensemble richiede modelli identici su seed diversi")
-    per_ckpt = []
-    for c in ckpts:
-        cache = Path(c) / "test_probs.npz"
-        key = _key(test_frame["author"])
-        if cache.exists() and not recompute:
-            z = np.load(cache, allow_pickle=True)
-            if str(z["key"]) == key:
-                per_ckpt.append((list(z["authors"]), z["probs"]))
-                continue
-        authors, P = predict_frame(c, test_frame, device=device, batch_size=batch_size)
-        np.savez(cache, authors=np.array(authors), probs=P, key=key)
-        per_ckpt.append((authors, P))
-    common = [a for a in per_ckpt[0][0] if all(a in set(x[0]) for x in per_ckpt)]
-    mats = []
-    for authors, P in per_ckpt:
-        pos = {a: i for i, a in enumerate(authors)}
-        mats.append(P[[pos[a] for a in common]])
-    return common, np.mean(mats, axis=0), ref
+def load_dataset(roots, masking, dataset, strategy):
+    """
+    Ritorna {target: (y, p, n_seeds)} oppure None se manca qualche target.
+    Non si confrontano gli ID tra target.
+    """
+    data = {}
+    missing = []
+
+    for target in TARGETS[dataset]:
+        loaded = load_target(roots, masking, dataset, target, strategy)
+        if loaded is None:
+            missing.append(target)
+        else:
+            data[target] = loaded
+
+    if missing:
+        return None, missing
+
+    return data, []
 
 
-def evaluate_family(authors, P, test_frame: pd.DataFrame, targets, idx, thr: float = 0.5) -> dict:
-    """Metriche per task e media, con IC al 95% dal bootstrap (indici `idx` condivisi)."""
-    Y = test_frame.set_index("author").loc[authors, list(targets)].to_numpy().astype(int)
-    point = task_metrics(Y, P, targets, thr)
-    point_mean = mean_over_tasks(point)
-    boot_task, boot_mean = bootstrap_metrics(Y, P, targets, idx, thr)
-    return {"targets": list(targets), "n_authors": len(authors), "point": point, "point_mean": point_mean,
-            "ci": {t: {m: ci95(boot_task[t][m]) for m in METRICS} for t in targets},
-            "ci_mean": {m: ci95(boot_mean[m]) for m in METRICS}, "_boot_mean": boot_mean}
+# =========================================================
+# 2. SOGLIE E METRICHE
+# =========================================================
 
-
-def results_table(res: dict) -> pd.DataFrame:
+def select_thresholds(data, dataset):
+    thresholds = {}
     rows = []
-    for t in res["targets"]:
-        for m in METRICS:
-            lo, hi = res["ci"][t][m]
-            rows.append({"task": t, "metric": m, "value": res["point"][t][m], "ci_low": lo, "ci_high": hi})
-    for m in METRICS:
-        lo, hi = res["ci_mean"][m]
-        rows.append({"task": "MEDIA", "metric": m, "value": res["point_mean"][m], "ci_low": lo, "ci_high": hi})
+
+    for target in TARGETS[dataset]:
+        y, p, _ = data[target]
+        thr, val_mcc = select_threshold(y, p)
+        thresholds[target] = thr
+        rows.append({
+            "dataset": dataset,
+            "target": target,
+            "threshold": thr,
+            "validation_mcc_at_threshold": val_mcc,
+            "n_authors": len(y),
+            "pos_rate": float(y.mean()),
+        })
+
+    return thresholds, rows
+
+
+def point_results(data, dataset, thresholds):
+    return {
+        target: binary_metrics(data[target][0], data[target][1],
+                               thresholds[target])
+        for target in TARGETS[dataset]
+    }
+
+
+def combine(results, dataset):
+    """Media delle metriche sui target + exact_match = NaN."""
+    M = np.asarray([
+        [results[t][m] for m in METRICS]
+        for t in TARGETS[dataset]
+    ], dtype=float)
+    return np.append(np.nanmean(M, axis=0), np.nan)
+
+
+# =========================================================
+# 3. BOOTSTRAP (indipendente per target)
+# =========================================================
+
+def bootstrap_dataset(data, dataset, thresholds, n_boot, rng):
+    """
+    Ritorna {target: array (n_boot, len(METRICS))}.
+    Ogni target ricampiona i propri autori; soglia fissa.
+    """
+    out = {}
+
+    for target in TARGETS[dataset]:
+        y, p, _ = data[target]
+        n = len(y)
+        thr = thresholds[target]
+        arr = np.empty((n_boot, len(METRICS)), dtype=float)
+
+        for b in range(n_boot):
+            idx = rng.integers(0, n, size=n)
+            r = binary_metrics(y[idx], p[idx], thr)
+            arr[b] = [r[m] for m in METRICS]
+
+        out[target] = arr
+
+    return out
+
+
+def combined_boot(target_boot, dataset):
+    stack = np.stack([target_boot[t] for t in TARGETS[dataset]], axis=0)
+    mean = np.nanmean(stack, axis=0)
+    nan_col = np.full((mean.shape[0], 1), np.nan)
+    return np.hstack([mean, nan_col])
+
+
+def bootstrap_ci(samples):
+    low, high = np.nanpercentile(
+        np.asarray(samples, dtype=float), [2.5, 97.5], axis=0
+    )
+    return low, high
+
+
+# =========================================================
+# 4. RANKING
+# =========================================================
+
+def create_ranking(combined_df):
+    """
+    Ranking separato per MBTI e Big Five su AUC, Balanced Accuracy, MCC.
+    Score = media dei tre rank (minore = meglio).
+    """
+    rows = []
+
+    for dataset in ["mbti", "big_five"]:
+        subset = combined_df[combined_df["dataset"] == dataset]
+        if subset.empty:
+            continue
+
+        pivot = subset.pivot_table(
+            index=["masking", "strategy"],
+            columns="metric",
+            values="value",
+        )
+
+        required = ["auc", "balanced_accuracy", "mcc"]
+        pivot = pivot.dropna(subset=required)
+        if pivot.empty:
+            continue
+
+        ranks = pivot[required].rank(ascending=False, method="average")
+        pivot["mean_rank"] = ranks.mean(axis=1)
+        pivot["ranking_score"] = 1 - (
+            (pivot["mean_rank"] - 1) / max(len(pivot) - 1, 1)
+        )
+        pivot = pivot.sort_values(["mean_rank", "auc"],
+                                  ascending=[True, False])
+
+        for position, ((masking, strategy), row) in enumerate(
+            pivot.iterrows(), start=1
+        ):
+            rows.append({
+                "dataset": dataset,
+                "rank": position,
+                "masking": masking,
+                "strategy": strategy,
+                "auc": row["auc"],
+                "balanced_accuracy": row["balanced_accuracy"],
+                "mcc": row["mcc"],
+                "mean_rank": row["mean_rank"],
+                "ranking_score": row["ranking_score"],
+            })
+
     return pd.DataFrame(rows)
 
 
-def evaluate_checkpoints(ckpts, test_frame, *, pair_with=None, B: int = 2000, boot_seed: int = 0,
-                         thr: float = 0.5, device=None, batch_size: int = 32, recompute: bool = False) -> dict:
-    """Valuta un ensemble (e, opzionalmente, lo confronta con un secondo ensemble sugli STESSI autori)."""
-    authors_a, P_a, cfg_a = ensemble_predictions(ckpts, test_frame, device=device,
-                                                 batch_size=batch_size, recompute=recompute)
-    out = {"config": {k: cfg_a[k] for k in ("level", "strategy", "dataset", "encoder", "targets")},
-           "n_checkpoints": len(ckpts)}
-    if pair_with:
-        authors_b, P_b, cfg_b = ensemble_predictions(pair_with, test_frame, device=device,
-                                                     batch_size=batch_size, recompute=recompute)
-        if cfg_b["level"] != cfg_a["level"]:
-            raise ValueError("Il confronto appaiato richiede lo stesso livello di masking (stessi autori)")
-        common = [a for a in authors_a if a in set(authors_b)]
-        pa = {a: i for i, a in enumerate(authors_a)}
-        pb = {a: i for i, a in enumerate(authors_b)}
-        P_a, P_b = P_a[[pa[a] for a in common]], P_b[[pb[a] for a in common]]
-        authors = common
-    else:
-        authors = authors_a
-    idx = bootstrap_indices(len(authors), B, boot_seed)        # lo STESSO ricampionamento per tutti
-    out["a"] = evaluate_family(authors, P_a, test_frame, cfg_a["targets"], idx, thr)
-    if pair_with:
-        out["b_config"] = {k: cfg_b[k] for k in ("level", "strategy", "dataset", "encoder", "targets")}
-        out["b"] = evaluate_family(authors, P_b, test_frame, cfg_b["targets"], idx, thr)
-        diff = paired_difference(out["a"]["_boot_mean"], out["b"]["_boot_mean"])
-        for m in METRICS:                                       # differenza puntuale sulle metriche medie
-            diff[m]["diff"] = out["a"]["point_mean"][m] - out["b"]["point_mean"][m]
-        out["paired_difference"] = diff
-    return out
+# =========================================================
+# 5. MAIN
+# =========================================================
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", nargs="+", required=True,
+                    help="Cartelle delle run gia' addestrate (una per seed).")
+    ap.add_argument("--out", default="validation_results")
+    ap.add_argument("--n_boot", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    if args.n_boot < 100:
+        raise ValueError("Use at least 100 bootstrap iterations.")
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+
+    per_target, combined_rows = [], []
+    threshold_rows, bootstrap_rows, skipped = [], [], []
+
+    for masking in MASKINGS:
+        for strategy in STRATEGIES:
+
+            print(f"\n[{masking} | {strategy}]")
+
+            try:
+                Dm, miss_m = load_dataset(args.ckpt, masking, "mbti", strategy)
+                Db, miss_b = load_dataset(args.ckpt, masking, "big_five",
+                                          strategy)
+            except ValueError as exc:
+                skipped.append({"masking": masking, "strategy": strategy,
+                                "reason": str(exc)})
+                print(f"  SKIPPED: {exc}")
+                continue
+
+            if Dm is None or Db is None:
+                reason = ("Missing validation probabilities: "
+                          f"mbti={miss_m}, big_five={miss_b}")
+                skipped.append({"masking": masking, "strategy": strategy,
+                                "reason": reason})
+                print(f"  SKIPPED: {reason}")
+                continue
+
+            datasets = {"mbti": Dm, "big_five": Db}
+            results, boots, comb_point, comb_boot = {}, {}, {}, {}
+
+            for dataset, data in datasets.items():
+                thr, thr_rows = select_thresholds(data, dataset)
+                for row in thr_rows:
+                    threshold_rows.append(
+                        {"masking": masking, "strategy": strategy, **row})
+
+                results[dataset] = (thr, point_results(data, dataset, thr))
+                boots[dataset] = bootstrap_dataset(
+                    data, dataset, thr, args.n_boot, rng)
+                comb_point[dataset] = combine(results[dataset][1], dataset)
+                comb_boot[dataset] = combined_boot(boots[dataset], dataset)
+
+            # ---- per target -------------------------------------
+            for dataset, data in datasets.items():
+                thr, res = results[dataset]
+                for target in TARGETS[dataset]:
+                    low, high = bootstrap_ci(boots[dataset][target])
+                    r = res[target]
+                    n_authors = len(data[target][0])
+                    n_seeds = data[target][2]
+
+                    row = {
+                        "masking": masking,
+                        "strategy": strategy,
+                        "dataset": dataset,
+                        "target": target,
+                        "n_authors": n_authors,
+                        "n_seeds": n_seeds,
+                        "threshold": thr[target],
+                        "pos_rate": r["pos_rate"],
+                        "majority_acc": r["majority_acc"],
+                    }
+                    for k, metric in enumerate(METRICS):
+                        row[metric] = r[metric]
+                        row[f"{metric}_ci95_low"] = low[k]
+                        row[f"{metric}_ci95_high"] = high[k]
+                    per_target.append(row)
+
+                    for k, metric in enumerate(METRICS):
+                        bootstrap_rows.append({
+                            "masking": masking,
+                            "strategy": strategy,
+                            "dataset": dataset,
+                            "target": target,
+                            "metric": metric,
+                            "value": r[metric],
+                            "ci95_low": low[k],
+                            "ci95_high": high[k],
+                            "n_authors": n_authors,
+                            "n_boot": args.n_boot,
+                            "interval_type": "percentile",
+                        })
+
+            # ---- combinate --------------------------------------
+            diff_point = comb_point["mbti"] - comb_point["big_five"]
+            diff_point[-1] = np.nan
+            diff_boot = comb_boot["mbti"] - comb_boot["big_five"]
+            diff_boot[:, -1] = np.nan
+
+            points = {
+                "mbti": (comb_point["mbti"], comb_boot["mbti"]),
+                "big_five": (comb_point["big_five"], comb_boot["big_five"]),
+                "mbti_minus_big_five": (diff_point, diff_boot),
+            }
+
+            n_auth = {
+                ds: [len(datasets[ds][t][0]) for t in TARGETS[ds]]
+                for ds in datasets
+            }
+            n_seeds_ds = {
+                ds: min(datasets[ds][t][2] for t in TARGETS[ds])
+                for ds in datasets
+            }
+
+            for name, (point, boot) in points.items():
+                low, high = bootstrap_ci(boot)
+
+                if name == "mbti_minus_big_five":
+                    n_authors_min = np.nan
+                    n_seeds = min(n_seeds_ds.values())
+                    per_tgt = ""
+                    interval = "percentile_independent"
+                else:
+                    n_authors_min = min(n_auth[name])
+                    n_seeds = n_seeds_ds[name]
+                    per_tgt = ";".join(
+                        f"{t}={n}" for t, n in zip(TARGETS[name], n_auth[name])
+                    )
+                    interval = "percentile_mean_of_targets"
+
+                for k, metric in enumerate(COMBINED_METRICS):
+                    row = {
+                        "masking": masking,
+                        "strategy": strategy,
+                        "dataset": name,
+                        "metric": metric,
+                        "value": point[k],
+                        "ci95_low": low[k],
+                        "ci95_high": high[k],
+                        "n_authors_min_per_target": n_authors_min,
+                        "n_authors_per_target": per_tgt,
+                        "n_seeds": n_seeds,
+                        "n_boot": args.n_boot,
+                        "interval_type": interval,
+                    }
+                    combined_rows.append(row)
+                    bootstrap_rows.append({**row, "target": "combined"})
+
+            cm, cb = comb_point["mbti"], comb_point["big_five"]
+            print(f"  MBTI:     AUC={cm[0]:.3f} | BA={cm[1]:.3f} | MCC={cm[2]:.3f}")
+            print(f"  Big Five: AUC={cb[0]:.3f} | BA={cb[1]:.3f} | MCC={cb[2]:.3f}")
+
+    # =====================================================
+    # SALVATAGGIO
+    # =====================================================
+
+    pd.DataFrame(skipped).to_csv(out / "skipped_configurations.csv",
+                                 index=False)
+
+    if not combined_rows:
+        print("\nNo results generated. Check val_probs.csv files.")
+        return
+
+    P = pd.DataFrame(per_target)
+    C = pd.DataFrame(combined_rows)
+    B = pd.DataFrame(bootstrap_rows)
+    T = pd.DataFrame(threshold_rows)
+    R = create_ranking(C)
+
+    P.to_csv(out / "val_per_target.csv", index=False)
+    C.to_csv(out / "val_combined.csv", index=False)
+    T.to_csv(out / "val_thresholds.csv", index=False)
+    B.to_csv(out / "val_bootstrap_ci.csv", index=False)
+    R.to_csv(out / "val_ranking.csv", index=False)
+
+    print("\n" + "=" * 80)
+    print("VALIDATION RANKING")
+    print("=" * 80)
+
+    for dataset in ["mbti", "big_five"]:
+        subset = R[R["dataset"] == dataset]
+        print(f"\n{dataset.upper()}")
+        if subset.empty:
+            print("No ranking available.")
+            continue
+        print(subset[["rank", "masking", "strategy", "auc",
+                      "balanced_accuracy", "mcc", "mean_rank"]]
+              .round(3).to_string(index=False))
+
+    print("\n" + "=" * 80)
+    print("FILES SAVED")
+    print("=" * 80)
+    for name in ["val_per_target.csv", "val_combined.csv",
+                 "val_thresholds.csv", "val_bootstrap_ci.csv",
+                 "val_ranking.csv", "skipped_configurations.csv"]:
+        print(f"  {out / name}")
+    print("\nEvaluation completed.")
+
+
+if __name__ == "__main__":
+    main()

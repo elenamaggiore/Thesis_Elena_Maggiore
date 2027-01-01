@@ -9,13 +9,10 @@ import traceback
 from dataclasses import asdict, replace
 from pathlib import Path
 import numpy as np
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
-from models.cnn import Config, train_cnn
-from cnn import Config, train_cnn
-from seq_data import (DATASET_TARGETS, MASKINGS, STRATEGIES, STRATEGY_PREPROCESSING,
-                      TokenCache, W2VSpace)
+from ..src.models.cnn import Config, train_cnn
+from ..src.data.seq_data import (DATASET_TARGETS, MASKINGS, STRATEGIES, STRATEGY_PREPROCESSING,TokenCache, W2VSpace)
 
+# Configs
 GRID = {
     "kernel_sizes": ["2,3,4", "3,4,5"],
     "n_filters": [64, 128],
@@ -28,18 +25,16 @@ SUMMARY_FIELDS = ["masking", "dataset", "target", "strategy", "seed", "best_epoc
                   "n_val_authors", "seconds", "val_pos_rate", "val_majority_acc", "val_accuracy",
                   "val_balanced_accuracy", "val_macro_f1", "val_f1_pos", "val_mcc", "val_auc"]
 
-
+# Utils
 def paths(data_root, masking, dataset, target, strategy):
     d = Path(data_root) / masking / dataset / target / strategy
-    return d / "train.csv", d / "val.csv"
-
+    return d / "train_text.csv", d / "val_text.csv"
 
 def load_group(w2v_root, masking, dataset, kind):
     d = Path(w2v_root) / masking / dataset / kind
     if not (d / "w2v.kv").exists():
         return None, None
     return W2VSpace(d), TokenCache(d / "tokens_cache.pkl")
-
 
 def append_row(path, fields, row):
     new = not Path(path).exists()
@@ -49,19 +44,18 @@ def append_row(path, fields, row):
             w.writeheader()
         w.writerow(row)
 
-
+# Train a single model
 def run_one(args, cfg, masking, dataset, target, strategy, out_dir, space, cache, save_weights=True):
     tr, va = paths(args.data_root, masking, dataset, target, strategy)
     if not tr.exists() or not va.exists():
-        return None, "CSV mancanti"
+        return None, "Missing CSV"
     if (Path(out_dir) / "metrics.json").exists() and not args.overwrite:
-        return json.loads((Path(out_dir) / "metrics.json").read_text()), "gia' completato"
+        return json.loads((Path(out_dir) / "metrics.json").read_text()), "Model already trained"
     res = train_cnn(tr, va, target, out_dir, cfg, strategy, space, cache, save_weights=save_weights)
     return res, "ok"
 
-
+# Fine tuning on a parameter grid, best average AUC is best config
 def tune(args, base):
-    """Griglia su un setting pilota (stesso seed). Sceglie la config con AUC medio piu' alto."""
     out = Path(f"{args.out_prefix}_tune")
     out.mkdir(parents=True, exist_ok=True)
     kind = STRATEGY_PREPROCESSING[PILOT["strategy"]]
@@ -86,13 +80,13 @@ def tune(args, base):
                     traceback.print_exc()
         mean_auc = float(np.nanmean(aucs)) if aucs else float("nan")
         rows.append({"cfg": ci, **params, "mean_val_auc": mean_auc, "n_runs": len(aucs)})
-        print(f"[tune] cfg{ci} {params} -> AUC medio {mean_auc:.4f} ({len(aucs)} run)", flush=True)
+        print(f"Config {ci} {params} -> avg AUC {mean_auc:.4f} ({len(aucs)} run)", flush=True)
     for g in groups.values():
         if g[1] is not None:
             g[1].save()
     valid = [r for r in rows if not np.isnan(r["mean_val_auc"])]
     if not valid:
-        raise RuntimeError("Tuning fallito: nessuna run valida")
+        raise RuntimeError("No valid runs")
     with open(out / "tune_results.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
@@ -100,10 +94,11 @@ def tune(args, base):
     best = max(valid, key=lambda r: r["mean_val_auc"])
     chosen = {k: best[k] for k in GRID}
     (out / "best_config.json").write_text(json.dumps(chosen, indent=2))
-    print(f"[tune] scelta: {chosen}", flush=True)
+    print(f"Chosen parameters: {chosen}", flush=True)
     return replace(base, **chosen)
 
 
+# Main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data_root", required=True)
@@ -112,9 +107,9 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="+", default=[11, 12, 13])
     ap.add_argument("--maskings", nargs="+", default=MASKINGS)
     ap.add_argument("--strategies", nargs="+", default=STRATEGIES)
-    ap.add_argument("--config", help="JSON con override di Config (es. best_config.json)")
-    ap.add_argument("--tune", action="store_true", help="prima sceglie gli iperparametri sul pilota")
-    ap.add_argument("--max_authors", type=int, default=0, help="prove rapide")
+    ap.add_argument("--config")
+    ap.add_argument("--tune", action="store_true")
+    ap.add_argument("--max_authors", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
@@ -133,6 +128,7 @@ def main():
     t_all = time.time()
     n_done = n_skip = n_fail = 0
 
+    # For cycle on masking strategies -> targets -> oversampling strategies
     for masking in args.maskings:
         for dataset, targets in DATASET_TARGETS.items():
             for kind in ("full", "minimal"):
@@ -141,7 +137,7 @@ def main():
                     continue
                 space, cache = load_group(args.w2v_root, masking, dataset, kind)
                 if space is None:
-                    print(f"[skip] W2V mancante: {masking}/{dataset}/{kind}")
+                    print(f"Missing Word2Vec: {masking}/{dataset}/{kind}")
                     continue
                 for strategy in strategies:
                     for target in targets:
@@ -170,11 +166,11 @@ def main():
                                 n_fail += 1
                                 traceback.print_exc()
                                 append_row(failed, ["run", "error"], {"run": name, "error": repr(exc)})
-                    cache.save()           # la tokenizzazione resta su disco per i rilanci
+                    cache.save()
                 cache.save()
                 del space, cache
-    print(f"\nFINITO: completate={n_done} saltate={n_skip} fallite={n_fail} "
-          f"tempo={(time.time() - t_all) / 3600:.1f} h")
+    print(f"\Completed = {n_done} skipped = {n_skip} failed = {n_fail} "
+          f"Complete in {(time.time() - t_all) / 3600:.1f} hours")
 
 
 if __name__ == "__main__":

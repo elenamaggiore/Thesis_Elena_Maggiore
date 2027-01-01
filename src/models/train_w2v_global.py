@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from seq_data import DATASET_TARGETS, MASKINGS, train_global_w2v
+from src.data.seq_data import DATASET_TARGETS, MASKINGS, train_global_w2v
 
 KINDS = ("full", "minimal")
 
