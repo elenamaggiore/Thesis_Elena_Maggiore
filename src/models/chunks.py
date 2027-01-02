@@ -1,14 +1,7 @@
-"""
-Chunking comments (max 512 tokens) for each author.
-Pooling chunks per author to perform casual resampling for each epoch.
-
-"""
-
+#Libraries
 from __future__ import annotations
-
 import json
 import math
-
 import numpy as np
 import pandas as pd
 import torch
@@ -18,6 +11,7 @@ TEXT_COL = "text"
 LABEL_COL = "y"
 ID_COL = "author"
 
+# Gets comments from documents
 def parse_comments(x) -> tuple[list[str], bool]:
     if not isinstance(x, str):
         return [], False
@@ -33,32 +27,25 @@ def parse_comments(x) -> tuple[list[str], bool]:
         return [c.strip() for c in s.split("|||") if c.strip()], True
     return ([s] if s else []), False
 
+
+# Creates a dataframe with comments, authors and labels
 def read_split(
     path,
     target: str,
     require_label: bool = True,
     allow_generic_label: bool = True
 ):
-    """
-    Returns a CSV with raw text, labels, author ids, number of discarded empty rows.
-
-    Train and validation have text, y, author columns. For the test set, only
-    columns text, target-specific columns, author are kept.
-
-    """
 
     df = pd.read_csv(path, low_memory=False)
 
     if TEXT_COL not in df.columns:
         raise KeyError(
             f"{path}: column '{TEXT_COL}' not found."
-            f"Columns: {list(df.columns)}"
         )
 
     if ID_COL not in df.columns:
         raise KeyError(
             f"{path}: column '{ID_COL}' not found."
-            f"Columns: {list(df.columns)}"
         )
 
     if target in df.columns:
@@ -96,12 +83,14 @@ def read_split(
     return df[TEXT_COL].tolist(), labels, ids, n_drop
 
 
+# Samples evenly
 def evenly_spaced(n: int, k: int) -> list[int]:
     if n <= k:
         return list(range(n))
     return sorted(set(np.linspace(0, n - 1, k).round().astype(int).tolist()))
 
 
+# Packs comments
 def _pack(comment_ids: list[list[int]], body: int, sep_id: int) -> list[list[int]]:
     chunks, cur = [], []
     for ids in comment_ids:
@@ -118,13 +107,14 @@ def _pack(comment_ids: list[list[int]], body: int, sep_id: int) -> list[list[int
     return chunks
 
 
+# Chunks comments
 def build_chunks(tokenizer, texts, max_len: int, max_chunks: int, max_comments: int = 1500):
     body = max_len - 2
     cls_id, sep_id = tokenizer.cls_token_id, tokenizer.sep_token_id
     out = []
     for raw in texts:
         comments, is_list = parse_comments(raw)
-        if len(comments) > max_comments:  # limita la tokenizzazione degli autori molto attivi
+        if len(comments) > max_comments:
             comments = [comments[i] for i in evenly_spaced(len(comments), max_comments)]
         if is_list:
             ids = tokenizer(comments, add_special_tokens=False, truncation=True, max_length=body)["input_ids"]
@@ -138,8 +128,8 @@ def build_chunks(tokenizer, texts, max_len: int, max_chunks: int, max_comments: 
     return out
 
 
+# Class for containing all chunks
 class ChunkPool:
-
     def __init__(self, pool: list[list[list[int]]], labels):
         self.pool = pool
         self.labels = np.zeros(len(pool), dtype=int) if labels is None else np.asarray(labels)
@@ -157,15 +147,17 @@ class ChunkPool:
                 items.append((chunks[i], int(self.labels[a]), a))
         order = rng.permutation(len(items))
         return [items[i] for i in order]
-
+    
     def eval_items(self):
         return [(c, int(self.labels[a]), a) for a, chunks in enumerate(self.pool) for c in chunks]
 
 
+# Creates the Chunk Pool from input text
 def build_pool(tokenizer, texts, labels, max_len: int, max_chunks: int, max_comments: int = 1500) -> ChunkPool:
     return ChunkPool(build_chunks(tokenizer, texts, max_len, max_chunks, max_comments), labels)
 
 
+# Made into class because it's easier to calculate length and obtaining specific items
 class ChunkDataset(Dataset):
     def __init__(self, items):
         self.items = items
@@ -177,6 +169,7 @@ class ChunkDataset(Dataset):
         return self.items[i]
 
 
+# Padding
 def make_collate(pad_id: int):
     def collate(batch):
         L = max(len(b[0]) for b in batch)

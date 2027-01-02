@@ -1,19 +1,11 @@
-"""
-Single-target RoBERTa model for binary classification.
-Inspired from Shum et al.' paper.
-Training is chunk-based (chunks are labelled with author's label). Validation is
-author-based (averages chunk probabilities).
-
-"""
+# Libraries
 from __future__ import annotations
-
 import gc
 import json
 import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import torch
@@ -23,12 +15,12 @@ from scipy.stats import rankdata
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
-
 from chunks import ChunkDataset, build_pool, make_collate, read_split
 
+# Metrics
 METRICS = ["accuracy", "balanced_accuracy", "macro_f1", "f1_pos", "mcc", "auc"]
 
-
+# RoBERTa model configuration
 @dataclass
 class Config:
     encoder: str = "roberta-base"
@@ -51,19 +43,20 @@ class Config:
     seed: int = 11
     split_seed: int = 11
     val_size: float = 0.2
-
-    micro_batch: int = 1              # < batch_size => gradient accumulation
-    grad_checkpointing: bool = False   # Turn FALSE if more memory is needed
+    micro_batch: int = 1
+    grad_checkpointing: bool = False
     max_comments_per_author: int = 1500
-    max_authors: int = 0               # for quick testing (0 gets all authors)
+    max_authors: int = 0
 
 
+# Seed must be set on torch too
 def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
+# RoBERTa encoder
 class BinaryEncoder(nn.Module):
 
     def __init__(self, encoder: str, dropout: float, n_out: int = 1, grad_checkpointing: bool = False):
@@ -75,16 +68,17 @@ class BinaryEncoder(nn.Module):
         self.head = nn.Linear(self.encoder.config.hidden_size, n_out)
         self.n_out = n_out
 
+    # Transformer, mean pooling, ffn
     def forward(self, input_ids, attention_mask):
         h = self.encoder(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         m = attention_mask.unsqueeze(-1).to(h.dtype)
-        pooled = (h * m).sum(1) / m.sum(1).clamp(min=1)  # media dei vettori dei token (pad esclusi)
+        pooled = (h * m).sum(1) / m.sum(1).clamp(min=1)
         out = self.head(self.dropout(pooled))
         return out.squeeze(-1) if self.n_out == 1 else out
 
 
+# Evaluation
 def val_metrics(y, p, thr: float = 0.5) -> dict:
-    """Metrics at author level. Best epoch is epoch with highest AUC (averaged by task)."""
     y, p = np.asarray(y).astype(int), np.asarray(p, dtype=float)
     yh = (p >= thr).astype(int)
     tp, tn = float(((yh == 1) & (y == 1)).sum()), float(((yh == 0) & (y == 0)).sum())
@@ -105,6 +99,7 @@ def val_metrics(y, p, thr: float = 0.5) -> dict:
             "mcc": float((tp * tn - fp * fn) / den) if den else 0.0, "auc": float(auc)}
 
 
+# Predictions on authors
 @torch.no_grad()
 def predict_pool(model, items, n_authors: int, device, amp: bool, batch_size: int, pad_id: int) -> np.ndarray:
     model.eval()
@@ -117,19 +112,21 @@ def predict_pool(model, items, n_authors: int, device, amp: bool, batch_size: in
         np.add.at(c, a.numpy(), 1)
     return np.where(c > 0, s / np.maximum(c, 1), np.nan)
 
+# Checkpoints:
 
+# Saving weights on CPU
 def _half_state(model):
     return {k: (v.detach().to("cpu", torch.float16) if v.is_floating_point() else v.detach().cpu().clone())
             for k, v in model.state_dict().items()}
 
-
+# Saving checkpoint, to avoid running training from the beginning if stopped
 def save_checkpoint(path, model, opt, sched, scaler, meta: dict) -> None:
     tmp = str(path) + ".tmp"
     torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
                 "scaler": scaler.state_dict(), "meta": meta}, tmp)
     os.replace(tmp, path)
 
-
+# Loading checkpoint, to avoid running training from the beginning if stopped
 def load_checkpoint(path, model, opt, sched, scaler) -> dict:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(ck["model"])
@@ -139,6 +136,7 @@ def load_checkpoint(path, model, opt, sched, scaler) -> dict:
     return ck["meta"]
 
 
+# Wrapper for building a pool of comments and predicting on it
 def predict_frame(ckpt_path, df: pd.DataFrame, text_col: str = "text", device=None) -> np.ndarray:
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = Config(**ck["cfg"])
@@ -152,7 +150,7 @@ def predict_frame(ckpt_path, df: pd.DataFrame, text_col: str = "text", device=No
     return predict_pool(model, pool.eval_items(), len(df), device, amp, cfg.batch_size * 2, tok.pad_token_id)
 
 
-
+# Train/Validation split
 def _make_val_split(texts, labels, ids, cfg: Config):
     idx = np.arange(len(texts))
     try:
@@ -162,7 +160,7 @@ def _make_val_split(texts, labels, ids, cfg: Config):
     pick = lambda ix: ([texts[i] for i in ix], labels[ix], [ids[i] for i in ix])
     return pick(tr), pick(va)
 
-
+# Subsample function (for tests)
 def _subsample(texts, labels, ids, n: int, seed: int):
     if not n or len(texts) <= n:
         return texts, labels, ids
@@ -170,6 +168,7 @@ def _subsample(texts, labels, ids, n: int, seed: int):
     return [texts[i] for i in ix], labels[ix], [ids[i] for i in ix]
 
 
+# Trains one model
 def train_run(train_csv, val_csv, target: str, out_dir, cfg: Config,
               test_data=None, save_weights: bool = False, resume: bool = True) -> dict:
 
@@ -264,7 +263,7 @@ def train_run(train_csv, val_csv, target: str, out_dir, cfg: Config,
 
         p_val = np.nan_to_num(predict_pool(model, va_items, len(va_txt), dev, amp, cfg.batch_size * 2, pad), nan=0.5)
         m = val_metrics(va_y, p_val)
-        score = m["auc"] if not np.isnan(m["auc"]) else m["macro_f1"]  # epoca migliore = AUC di validation
+        score = m["auc"] if not np.isnan(m["auc"]) else m["macro_f1"]
         meta["history"].append({"epoch": epoch, "train_loss": run_loss / max(steps, 1), **m})
         print(f"   epoca {epoch}: loss={run_loss / max(steps, 1):.4f} val_auc={m['auc']:.3f} val_macroF1={m['macro_f1']:.3f}")
         if score > meta["best_score"]:
@@ -300,7 +299,7 @@ def train_run(train_csv, val_csv, target: str, out_dir, cfg: Config,
               "history": meta["history"], "n_train_authors": len(tr_txt), "n_train_chunks_per_epoch": tr_pool.epoch_size(cfg.chunks_per_author),
               "n_val_authors": len(va_txt), "pos_weight": pw_val, "train_rows_dropped_no_text": tr_drop,
               "seconds": round(time.time() - t0, 1), "config": asdict(cfg)}
-    (out_dir / "metrics.json").write_text(json.dumps(result, indent=2))  # scritto per ultimo = "completato"
+    (out_dir / "metrics.json").write_text(json.dumps(result, indent=2))
 
     del model, opt, sched, scaler, meta
     gc.collect()

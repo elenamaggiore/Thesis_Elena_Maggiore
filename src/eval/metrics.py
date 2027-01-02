@@ -1,26 +1,9 @@
-
-"""
-metrics.py
-
-Metriche binarie a livello di autore.
-
-Metriche:
-- ROC-AUC
-- Balanced Accuracy
-- MCC
-- Accuracy
-- Macro-F1
-- F1 positivo
-
-La soglia viene selezionata sulla validation massimizzando MCC.
-"""
-
+# Libraries
 from __future__ import annotations
-
 import numpy as np
 from scipy.stats import rankdata
 
-
+# Metrics to compute
 METRICS = [
     "auc",
     "balanced_accuracy",
@@ -30,40 +13,25 @@ METRICS = [
     "f1_pos",
 ]
 
-
+# Computes binary metrics
 def binary_metrics(y, p, thr=0.5):
-    """
-    Calcola le metriche binarie.
-
-    Args:
-        y: etichette reali 0/1
-        p: probabilità della classe positiva
-        thr: soglia decisionale
-
-    Returns:
-        Dizionario delle metriche.
-    """
-
     y = np.asarray(y, dtype=int)
     p = np.asarray(p, dtype=float)
 
+    # Validation checks
     if len(y) == 0:
         raise ValueError("Empty dataset.")
-
     if len(y) != len(p):
         raise ValueError("Different lengths for y and p.")
-
     if not np.isin(y, [0, 1]).all():
         raise ValueError("Labels must be binary (0/1).")
-
     if not np.isfinite(p).all():
         raise ValueError("Probabilities contain NaN or Inf.")
-
     if np.any((p < 0) | (p > 1)):
         raise ValueError("Probabilities must be in [0, 1].")
 
+    # Confuion matrix
     yh = (p >= thr).astype(int)
-
     tp = float(((yh == 1) & (y == 1)).sum())
     tn = float(((yh == 0) & (y == 0)).sum())
     fp = float(((yh == 1) & (y == 0)).sum())
@@ -76,6 +44,7 @@ def binary_metrics(y, p, thr=0.5):
     tpr = tp / (tp + fn) if tp + fn else np.nan
     tnr = tn / (tn + fp) if tn + fp else np.nan
 
+    # Balanced Accuracy
     balanced_accuracy = (
         float(np.nanmean([tpr, tnr]))
         if not (np.isnan(tpr) and np.isnan(tnr))
@@ -99,12 +68,13 @@ def binary_metrics(y, p, thr=0.5):
         (tn + fn)
     )
 
+    # MCC
     mcc = (
         (tp * tn - fp * fn) / denominator
         if denominator else 0.0
     )
 
-    # ROC-AUC tramite rank statistic.
+    # AUC
     if npos > 0 and nneg > 0:
 
         ranks = rankdata(p)
@@ -131,45 +101,18 @@ def binary_metrics(y, p, thr=0.5):
     }
 
 
+# Best threshold is the one that maximises MCC
 def select_threshold(y, p):
-    """
-    Seleziona la soglia sulla validation massimizzando MCC.
-
-    Considera tutte le possibili separazioni tra probabilità
-    distinte, compresi i casi in cui tutte le predizioni
-    appartengono alla stessa classe.
-
-    In caso di parità seleziona la soglia più vicina a 0.5.
-    """
 
     y = np.asarray(y, dtype=int)
     p = np.asarray(p, dtype=float)
 
-    if len(y) == 0 or len(y) != len(p):
-        raise ValueError("Invalid validation data.")
-
-    if not np.isin(y, [0, 1]).all():
-        raise ValueError("Labels must be binary.")
-
-    if not np.isfinite(p).all():
-        raise ValueError("Invalid validation probabilities.")
-
-    if np.any((p < 0) | (p > 1)):
-        raise ValueError("Probabilities must be in [0, 1].")
-
-    if len(np.unique(y)) != 2:
-        raise ValueError(
-            "Validation must contain both classes."
-        )
-
     unique = np.unique(p)
-
     midpoints = (
         (unique[:-1] + unique[1:]) / 2
         if len(unique) > 1
         else np.array([])
     )
-
     candidates = np.concatenate([
         [0.0],
         midpoints,
@@ -184,9 +127,9 @@ def select_threshold(y, p):
         mcc = binary_metrics(y, p, thr)["mcc"]
 
         if (
-            mcc > best_mcc + 1e-12
+            mcc > best_mcc + 1e-10
             or (
-                abs(mcc - best_mcc) <= 1e-12
+                abs(mcc - best_mcc) <= 1e-10
                 and abs(thr - 0.5) < abs(best_thr - 0.5)
             )
         ):
@@ -197,6 +140,6 @@ def select_threshold(y, p):
     return best_thr, float(best_mcc)
 
 
-# Compatibilità con gli eventuali script precedenti.
+# Fix
 def val_metrics(y, p, thr=0.5):
     return binary_metrics(y, p, thr)

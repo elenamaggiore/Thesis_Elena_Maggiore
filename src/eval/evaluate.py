@@ -31,7 +31,6 @@ COMBINED_METRICS = METRICS + ["exact_match"]
 
 
 # Loading targets
-
 def load_target(roots, masking, dataset, target, strategy):
     frames = []
 
@@ -43,6 +42,7 @@ def load_target(roots, masking, dataset, target, strategy):
 
         df = pd.read_csv(path, dtype={"id": str})
 
+        # Validation checks
         if not {"id", "prob", "label"}.issubset(df.columns):
             raise ValueError(f"Missing columns in {path}")
 
@@ -96,12 +96,8 @@ def load_target(roots, masking, dataset, target, strategy):
         len(frames),
     )
 
-
+# Loading datasets with target and probability
 def load_dataset(roots, masking, dataset, strategy):
-    """
-    Ritorna {target: (y, p, n_seeds)} oppure None se manca qualche target.
-    Non si confrontano gli ID tra target.
-    """
     data = {}
     missing = []
 
@@ -118,14 +114,10 @@ def load_dataset(roots, masking, dataset, strategy):
     return data, []
 
 
-# =========================================================
-# 2. SOGLIE E METRICHE
-# =========================================================
-
+# Selecting thresholds for each target
 def select_thresholds(data, dataset):
     thresholds = {}
     rows = []
-
     for target in TARGETS[dataset]:
         y, p, _ = data[target]
         thr, val_mcc = select_threshold(y, p)
@@ -138,10 +130,9 @@ def select_thresholds(data, dataset):
             "n_authors": len(y),
             "pos_rate": float(y.mean()),
         })
-
     return thresholds, rows
 
-
+# Obtaining results after establishing thresholds
 def point_results(data, dataset, thresholds):
     return {
         target: binary_metrics(data[target][0], data[target][1],
@@ -149,9 +140,8 @@ def point_results(data, dataset, thresholds):
         for target in TARGETS[dataset]
     }
 
-
+# Averaging metrics on targets
 def combine(results, dataset):
-    """Media delle metriche sui target + exact_match = NaN."""
     M = np.asarray([
         [results[t][m] for m in METRICS]
         for t in TARGETS[dataset]
@@ -159,17 +149,9 @@ def combine(results, dataset):
     return np.append(np.nanmean(M, axis=0), np.nan)
 
 
-# =========================================================
-# 3. BOOTSTRAP (indipendente per target)
-# =========================================================
-
+# Bootstrap
 def bootstrap_dataset(data, dataset, thresholds, n_boot, rng):
-    """
-    Ritorna {target: array (n_boot, len(METRICS))}.
-    Ogni target ricampiona i propri autori; soglia fissa.
-    """
     out = {}
-
     for target in TARGETS[dataset]:
         y, p, _ = data[target]
         n = len(y)
@@ -182,17 +164,16 @@ def bootstrap_dataset(data, dataset, thresholds, n_boot, rng):
             arr[b] = [r[m] for m in METRICS]
 
         out[target] = arr
-
     return out
 
-
+# Bootstrap on each target
 def combined_boot(target_boot, dataset):
     stack = np.stack([target_boot[t] for t in TARGETS[dataset]], axis=0)
     mean = np.nanmean(stack, axis=0)
     nan_col = np.full((mean.shape[0], 1), np.nan)
     return np.hstack([mean, nan_col])
 
-
+# Bootstrap on confidence intervals
 def bootstrap_ci(samples):
     low, high = np.nanpercentile(
         np.asarray(samples, dtype=float), [2.5, 97.5], axis=0
@@ -200,17 +181,9 @@ def bootstrap_ci(samples):
     return low, high
 
 
-# =========================================================
-# 4. RANKING
-# =========================================================
-
+# Ranking on AUC, Balanced Accuracy, MCC
 def create_ranking(combined_df):
-    """
-    Ranking separato per MBTI e Big Five su AUC, Balanced Accuracy, MCC.
-    Score = media dei tre rank (minore = meglio).
-    """
     rows = []
-
     for dataset in ["mbti", "big_five"]:
         subset = combined_df[combined_df["dataset"] == dataset]
         if subset.empty:
@@ -227,6 +200,7 @@ def create_ranking(combined_df):
         if pivot.empty:
             continue
 
+        # Rank is 1-average of the metrics
         ranks = pivot[required].rank(ascending=False, method="average")
         pivot["mean_rank"] = ranks.mean(axis=1)
         pivot["ranking_score"] = 1 - (
@@ -253,21 +227,14 @@ def create_ranking(combined_df):
     return pd.DataFrame(rows)
 
 
-# =========================================================
-# 5. MAIN
-# =========================================================
-
+# Main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", nargs="+", required=True,
-                    help="Cartelle delle run gia' addestrate (una per seed).")
+    ap.add_argument("--ckpt", nargs="+", required=True)
     ap.add_argument("--out", default="validation_results")
     ap.add_argument("--n_boot", type=int, default=2000)
-    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--seed", type=int, default=11)
     args = ap.parse_args()
-
-    if args.n_boot < 100:
-        raise ValueError("Use at least 100 bootstrap iterations.")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -314,7 +281,6 @@ def main():
                 comb_point[dataset] = combine(results[dataset][1], dataset)
                 comb_boot[dataset] = combined_boot(boots[dataset], dataset)
 
-            # ---- per target -------------------------------------
             for dataset, data in datasets.items():
                 thr, res = results[dataset]
                 for target in TARGETS[dataset]:
@@ -355,7 +321,6 @@ def main():
                             "interval_type": "percentile",
                         })
 
-            # ---- combinate --------------------------------------
             diff_point = comb_point["mbti"] - comb_point["big_five"]
             diff_point[-1] = np.nan
             diff_boot = comb_boot["mbti"] - comb_boot["big_five"]
@@ -414,10 +379,7 @@ def main():
             print(f"  MBTI:     AUC={cm[0]:.3f} | BA={cm[1]:.3f} | MCC={cm[2]:.3f}")
             print(f"  Big Five: AUC={cb[0]:.3f} | BA={cb[1]:.3f} | MCC={cb[2]:.3f}")
 
-    # =====================================================
-    # SALVATAGGIO
-    # =====================================================
-
+    # Saving output
     pd.DataFrame(skipped).to_csv(out / "skipped_configurations.csv",
                                  index=False)
 

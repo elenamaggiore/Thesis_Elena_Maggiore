@@ -1,49 +1,18 @@
-"""
-run_roberta_all.py
-
-Addestra RoBERTa (un modello per target) per:
-    4 masking (none, limited, full, llm)
-    x 9 target (4 MBTI + 5 Big Five)
-    x strategia no_oversampling
-= 36 modelli.
-
-Parametri = quelli del pilota riuscito (thinking / none), con epochs=5.
-
-- Salta i modelli gia' completati (esiste metrics.json, scritto per ultimo).
-- Se un'esecuzione viene interrotta (Ctrl+C, crash, spegnimento) basta rilanciare
-  lo stesso comando: i modelli completati si saltano e quello interrotto riparte
-  dall'ultima epoca (last.pt).
-- Se un modello fallisce (es. out of memory) lo registra e passa al successivo.
-- L'output ha la struttura che legge evaluate.py:
-    <out_root>/<masking>/<dataset>/<target>/no_oversampling/val_probs.csv
-
-Va lanciato dalla cartella che contiene roberta.py e chunks.py.
-
-Esempi:
-    python run_roberta_all.py --data_root Datasets_ready_to_train --out_root Models_roberta_s11
-    python run_roberta_all.py --data_root Datasets_ready_to_train --out_root Models_roberta_s12 --seed 12
-    python run_roberta_all.py --data_root Datasets_ready_to_train --out_root Models_roberta_s11 \
-        --datasets big_five --maskings none
-"""
-
+# Libraries
 from __future__ import annotations
-
 import argparse
 import gc
 import json
 import time
 import traceback
 from pathlib import Path
-
 import pandas as pd
 import torch
+from ..src.models.roberta import Config, train_run
 
-from roberta import Config, train_run
-
+# For computational reasons, I only trained on no_oversampling
 STRATEGY = "no_oversampling"
-
 MASKINGS = ["none", "limited", "full", "llm"]
-
 TARGETS = {
     "big_five": [
         "openness",
@@ -60,9 +29,8 @@ TARGETS = {
     ],
 }
 
-
+# Configuration
 def build_config(args) -> Config:
-    """Parametri del pilota riuscito; epochs=5 come richiesto."""
     return Config(
         encoder=args.encoder,
         dropout=0.3,
@@ -82,15 +50,15 @@ def build_config(args) -> Config:
         pos_weight_max=3.0,
         amp=True,
         seed=args.seed,
-        split_seed=11,          # lo split e' gia' fatto (val.csv): non cambiare tra i seed
+        split_seed=11,
         val_size=0.2,
         micro_batch=args.micro_batch,
         grad_checkpointing=args.grad_checkpointing,
-        max_comments_per_author=2000,
+        max_comments_per_author=1500,
         max_authors=args.max_authors,
     )
 
-
+# Summary of the training of one model
 def summary_row(masking, dataset, target, seed, metrics: dict) -> dict:
     val = metrics.get("val") or {}
     return {
@@ -107,25 +75,22 @@ def summary_row(masking, dataset, target, seed, metrics: dict) -> dict:
     }
 
 
+# Main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data_root", required=True,
-                    help="Cartella con <masking>/<dataset>/<target>/no_oversampling/{train,val}.csv")
-    ap.add_argument("--out_root", required=True, help="Cartella dei modelli (una per seed).")
+    ap.add_argument("--data_root", required=True)
+    ap.add_argument("--out_root", required=True)
     ap.add_argument("--train_name", default="train_text.csv")
     ap.add_argument("--val_name", default="val_text.csv")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--encoder", default="roberta-base")
-    ap.add_argument("--micro_batch", type=int, default=1,
-                    help="Solo velocita'/memoria: il batch effettivo resta 16.")
+    ap.add_argument("--micro_batch", type=int, default=1)
     ap.add_argument("--grad_checkpointing", action="store_true")
-    ap.add_argument("--max_authors", type=int, default=0,
-                    help="0 = tutti; N = sottocampione per una prova veloce.")
+    ap.add_argument("--max_authors", type=int, default=0)
     ap.add_argument("--maskings", nargs="+", default=MASKINGS, choices=MASKINGS)
     ap.add_argument("--datasets", nargs="+", default=list(TARGETS), choices=list(TARGETS))
-    ap.add_argument("--save_weights", action="store_true",
-                    help="Salva best.pt (circa 500 MB per modello).")
+    ap.add_argument("--save_weights", action="store_true")
     args = ap.parse_args()
 
     data_root = Path(args.data_root).resolve()
@@ -136,7 +101,7 @@ def main():
 
     jobs = [
         (masking, dataset, target)
-        for dataset in args.datasets          # prima Big Five (piu' veloce), poi MBTI
+        for dataset in args.datasets
         for masking in args.maskings
         for target in TARGETS[dataset]
     ]
@@ -144,11 +109,9 @@ def main():
     rows, skipped, failed = [], [], []
     t_all = time.time()
 
-    print("=" * 75)
-    print(f"RoBERTa | strategia {STRATEGY} | seed {args.seed} | epoche {args.epochs}")
-    print(f"Modelli previsti: {len(jobs)}")
-    print(f"Output: {out_root}")
-    print("=" * 75)
+    print(f"RoBERTa | {STRATEGY} | seed {args.seed} | epochs {args.epochs}")
+    print(f"Models: {len(jobs)}")
+    print(f"Output saved in {out_root}")
 
     def save_summaries():
         pd.DataFrame(rows).to_csv(out_root / "training_summary.csv", index=False)
@@ -168,18 +131,18 @@ def main():
 
         missing = [str(p) for p in (train_csv, val_csv) if not p.exists()]
         if missing:
-            print("SKIPPED: file mancanti:", *missing, sep="\n  - ")
+            print("Missing ", *missing, sep="\n  - ")
             skipped.append({"masking": masking, "dataset": dataset, "target": target,
                             "reason": "missing input", "detail": "; ".join(missing)})
             save_summaries()
             continue
 
         if done.exists():
-            print("SKIPPED: gia' completato.")
+            print("Already trained, skipped.")
             rows.append(summary_row(masking, dataset, target, args.seed,
                                     json.loads(done.read_text())))
             skipped.append({"masking": masking, "dataset": dataset, "target": target,
-                            "reason": "already completed", "detail": ""})
+                            "reason": "already trained", "detail": ""})
             save_summaries()
             continue
 
@@ -201,10 +164,10 @@ def main():
 
         except KeyboardInterrupt:
             save_summaries()
-            print("\nInterrotto. Rilancia lo stesso comando per riprendere.")
+            print("\n Stopped.")
             raise
 
-        except Exception as exc:  # es. out of memory: passa al modello successivo
+        except Exception as exc:
             print(f"FAILED: {exc}")
             traceback.print_exc()
             failed.append({"masking": masking, "dataset": dataset, "target": target,
@@ -216,16 +179,13 @@ def main():
         save_summaries()
 
     elapsed = (time.time() - t_all) / 3600
-    print("\n" + "=" * 75)
-    print("RIEPILOGO")
-    print("=" * 75)
-    print(f"Completati/presenti: {len(rows)}")
-    print(f"Saltati:             {len(skipped)}")
-    print(f"Falliti:             {len(failed)}")
-    print(f"Tempo:               {elapsed:.1f} ore")
-    print(f"Riepilogo: {out_root / 'training_summary.csv'}")
-    if failed:
-        print(f"ATTENZIONE: controlla {out_root / 'failed.csv'} e rilancia per riprovare.")
+
+    print("Training finished.")
+    print(f"Successfull: {len(rows)}")
+    print(f"Skipped:             {len(skipped)}")
+    print(f"Failed:             {len(failed)}")
+    print(f"Time elapsed:               {elapsed:.1f} hours")
+    print(f"Output saved in {out_root / 'training_summary.csv'}")
 
 
 if __name__ == "__main__":
